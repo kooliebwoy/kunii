@@ -1,7 +1,9 @@
 import { env } from 'cloudflare:workers';
+import { runInDurableObject } from 'cloudflare:test';
 import { describe, expect, it } from 'vitest';
 import { initKuniiORM } from '../../src/init.js';
 import type { KuniiColumnDefinition, KuniiSchema, KuniiSchemaDefinition, KuniiTableDefinition } from '../../src/index.js';
+import { previewDurableObjectMigrations } from '../../src/migrations/durable-object.js';
 import { splitSqlStatements } from '../../src/migrations/utils.js';
 
 async function database(backend: 'D1' | 'DO') {
@@ -19,16 +21,19 @@ async function database(backend: 'D1' | 'DO') {
       if (!result.success) throw new Error(result.error);
     } else await initKuniiORM({ DB: schema }).migrateOnce({ DB: env.DB });
   };
+  const preview = (schema: KuniiSchema) => backend === 'D1'
+    ? initKuniiORM({ DB: schema }).previewMigration(env, 'DB')
+    : runInDurableObject(stub, (_, state) => previewDurableObjectMigrations(state.storage, schema));
   const schema = (version: number, columns: Record<string, KuniiColumnDefinition>, indexes?: KuniiTableDefinition['indexes']): KuniiSchemaDefinition => ({
     name: table, version, tables: { [table]: { columns: { id: { type: 'integer', primaryKey: true }, ...columns }, indexes } },
   });
   const history = () => exec(`SELECT version FROM _kuratchi_migrations WHERE schema_name = '${table}' ORDER BY version`);
-  return { table, exec, migrate, schema, history };
+  return { table, exec, migrate, preview, schema, history };
 }
 
 describe.each(['D1', 'DO'] as const)('%s public initialization migration parity', backend => {
   it('adopts an equivalent object definition and preserves rows and indexes through later edits', async () => {
-    const { table, exec, migrate, schema, history } = await database(backend);
+    const { table, exec, migrate, preview, schema, history } = await database(backend);
     await migrate({ name: table, version: 1, tables: [{ name: table, columns: [
       { name: 'id', type: 'integer', primaryKey: true },
       { name: 'title', type: 'text', default: { kind: 'value', value: 'draft' }, notNull: true },
@@ -43,11 +48,74 @@ describe.each(['D1', 'DO'] as const)('%s public initialization migration parity'
     const indexes = { [`${table}_status`]: { columns: ['status'] } };
     await migrate(schema(2, { title, status }, indexes));
     await expect(exec(`INSERT INTO ${table} (id, status) VALUES (2, 'pending')`)).rejects.toThrow(/CHECK constraint/i);
-    await migrate(schema(3, { label: { ...title, renameFrom: 'title' }, status }, indexes));
+    const next = schema(3, { label: { ...title, renameFrom: 'title' }, status }, indexes);
+    expect(await preview(next)).toMatchObject({
+      currentVersion: 2, targetVersion: 3, blockers: [], affectedTables: [table],
+      statements: [`ALTER TABLE "${table}" RENAME COLUMN "title" TO "label";`],
+    });
+    expect(await history()).toHaveLength(2);
+    expect(await exec(`SELECT title FROM ${table}`)).toEqual([{ title: 'keep me' }]);
+    await migrate(next);
 
     expect(await history()).toHaveLength(3);
     expect(await exec(`SELECT id, label, status FROM ${table}`)).toEqual([{ id: 1, label: 'keep me', status: 'open' }]);
     expect(await exec(`PRAGMA index_info(${table}_status)`)).toEqual([expect.objectContaining({ name: 'status' })]);
+  });
+
+  it('previews and rebuilds both shared defaults after a legacy required-column addition', async () => {
+    const { table, exec, migrate, preview, schema, history } = await database(backend);
+    const activity = `${table}_activity`;
+    const index = `${activity}_source`;
+    const first = schema(1, {});
+    const combined = (version: number, value: 'app' | 'sync'): KuniiSchemaDefinition => {
+      const source = { type: 'text', default: value } as const;
+      const items = schema(version, { source });
+      return {
+        ...items,
+        tables: {
+          ...items.tables,
+          [activity]: {
+            columns: { id: { type: 'integer', primaryKey: true }, source: { ...source, notNull: true } },
+            indexes: { [index]: { columns: ['source'] } },
+          },
+        },
+      };
+    };
+    await migrate({ ...first, tables: { ...first.tables, [activity]: { columns: first.tables[table].columns } } });
+    await exec(`INSERT INTO "${table}" VALUES (1)`);
+    await exec(`INSERT INTO "${activity}" VALUES (1)`);
+    // The previous release wrote defaults before NOT NULL when adding columns.
+    await exec(`ALTER TABLE "${activity}" ADD COLUMN "source" TEXT DEFAULT 'app' NOT NULL`);
+    await migrate(combined(2, 'app'));
+    const next = combined(3, 'sync');
+    const plan = await preview(next);
+    expect(plan).toMatchObject({
+      currentVersion: 2, targetVersion: 3, blockers: [], warnings: [], affectedTables: [table, activity],
+      recordsMigration: true, unresolved: false,
+    });
+    expect(plan.statements).toHaveLength(9);
+    expect(plan.statements.slice(1, 4)).toEqual([
+      `INSERT INTO "_kunii_rebuild_${table}" ("id", "source") SELECT "id", "source" FROM "${table}";`,
+      `DROP TABLE "${table}";`,
+      `ALTER TABLE "_kunii_rebuild_${table}" RENAME TO "${table}";`,
+    ]);
+    expect(plan.statements[8]).toContain(`CREATE INDEX "${index}"`);
+    expect(await history()).toHaveLength(2);
+    expect(await exec(`PRAGMA table_info("${activity}")`)).toContainEqual(expect.objectContaining({
+      name: 'source', dflt_value: "'app'", notnull: 1,
+    }));
+    await migrate(next);
+    expect(await history()).toHaveLength(3);
+    expect(await exec(`SELECT statements_run FROM _kuratchi_migrations WHERE schema_name = '${table}' AND version = 3`))
+      .toEqual([{ statements_run: plan.statements.length }]);
+    for (const name of [table, activity]) {
+      await exec(`INSERT INTO "${name}" (id) VALUES (2)`);
+      expect(await exec(`SELECT source FROM "${name}" ORDER BY id`)).toEqual([{ source: 'app' }, { source: 'sync' }]);
+    }
+    expect(await exec(`PRAGMA table_info("${table}")`)).toContainEqual(expect.objectContaining({ name: 'source', notnull: 0 }));
+    await expect(exec(`UPDATE "${activity}" SET source = NULL WHERE id = 1`)).rejects.toThrow(/NOT NULL/);
+    expect(await exec(`PRAGMA index_info("${index}")`)).toContainEqual(expect.objectContaining({ name: 'source' }));
+    expect(await preview(next)).toMatchObject({ currentVersion: 3, statements: [], recordsMigration: false });
   });
 
   it('applies expression defaults and multiword foreign-key actions', async () => {
@@ -145,12 +213,18 @@ describe.each(['D1', 'DO'] as const)('%s public initialization migration parity'
   });
 
   it('protects cascading child rows and permits native parent-column renames', async () => {
-    const { table, exec, migrate, schema } = await database(backend);
+    const { table, exec, migrate, preview, schema, history } = await database(backend);
     await migrate(schema(1, { label: { type: 'text' } }));
     await exec(`INSERT INTO ${table} VALUES (1, 'keep')`);
     await exec(`CREATE TABLE ${table}_child (parent INTEGER REFERENCES ${table}(id) ON DELETE CASCADE)`);
     await exec(`INSERT INTO ${table}_child VALUES (1)`);
-    await expect(migrate(schema(2, { label: { type: 'text', unique: true } }))).rejects.toThrow('incoming foreign keys');
+    const target = schema(2, { label: { type: 'text', unique: true } });
+    expect(await preview(target)).toMatchObject({
+      currentVersion: 1, targetVersion: 2, affectedTables: [table], statements: [],
+      blockers: [expect.stringContaining('incoming foreign keys')], recordsMigration: false,
+    });
+    expect(await history()).toHaveLength(1);
+    await expect(migrate(target)).rejects.toThrow('incoming foreign keys');
     await migrate({ name: table, version: 2, tables: { [table]: { columns: { key: { type: 'integer', primaryKey: true, renameFrom: 'id' }, label: { type: 'text' } } } } });
     expect(await exec(`SELECT parent FROM ${table}_child`)).toEqual([{ parent: 1 }]);
     expect(await exec(`PRAGMA foreign_key_list(${table}_child)`)).toContainEqual(expect.objectContaining({ to: 'key' }));

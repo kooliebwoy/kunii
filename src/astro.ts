@@ -9,7 +9,7 @@ export interface AstroOrmMiddlewareOptions {
   locals?: string;
 }
 
-export function initKuniiORM<Schemas extends KuniiSchemas>(
+export function initKuniiORM<const Schemas extends KuniiSchemas>(
   schemas: Schemas,
   options: KuniiInitOptions = {},
 ) {

@@ -12,7 +12,7 @@ export interface KozeOrmMiddlewareOptions {
   locals?: string | false;
 }
 
-export function initKuniiORM<Schemas extends KuniiSchemas>(
+export function initKuniiORM<const Schemas extends KuniiSchemas>(
   schemas: Schemas,
   options: KuniiInitOptions = {},
 ) {

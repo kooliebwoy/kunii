@@ -21,15 +21,18 @@ function sqlType(col: Column): string {
   }
 }
 
-function defaultSql(d?: Column['default']): string | undefined {
-  if (!d) return undefined;
-  if (d.kind === 'raw') return `DEFAULT ${d.sql}`;
+export function renderDefaultValue(d: NonNullable<Column['default']>): string {
+  if (d.kind === 'raw') return d.sql;
   const v = d.value;
-  if (v === null) return 'DEFAULT NULL';
-  if (typeof v === 'number') return `DEFAULT ${v}`;
-  if (typeof v === 'boolean') return `DEFAULT ${v ? 1 : 0}`;
+  if (v === null) return 'NULL';
+  if (typeof v === 'number') return String(v);
+  if (typeof v === 'boolean') return v ? '1' : '0';
   const escaped = String(v).replace(/'/g, "''");
-  return `DEFAULT '${escaped}'`;
+  return `'${escaped}'`;
+}
+
+function defaultSql(d?: Column['default']): string | undefined {
+  return d ? `DEFAULT ${renderDefaultValue(d)}` : undefined;
 }
 
 function enumCheck(col: Column): string | undefined {
@@ -121,47 +124,25 @@ export function sameIndexDefinition(a: Index, b: Index): boolean {
 }
 
 function safeAddColumnSql(table: Table, col: Column): { statements: string[]; warning?: string } {
-  const type = sqlType(col);
   const tableName = q(table.name);
   const columnName = q(col.name);
-  const parts: string[] = [`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${type}`];
-  const statements: string[] = [];
+  const added = addedColumnDefinition(col);
+  const statements = [`ALTER TABLE ${tableName} ADD COLUMN ${columnDef(added)}`];
   let warning: string | undefined;
-  let canKeepNotNull = false;
 
-  if (col.default) {
-    if (col.default.kind === 'raw') {
-      warning = `Cannot preserve non-constant default when adding ${tableName}.${columnName} in SQLite; adding the column without a schema-level DEFAULT and backfilling existing rows.`;
-    } else {
-      const v = col.default.value;
-      if (v === null) parts.push('DEFAULT NULL');
-      else if (typeof v === 'number') parts.push(`DEFAULT ${v}`);
-      else if (typeof v === 'boolean') parts.push(`DEFAULT ${v ? 1 : 0}`);
-      else {
-        const escaped = String(v).replace(/'/g, "''");
-        parts.push(`DEFAULT '${escaped}'`);
-      }
-      canKeepNotNull = v !== null;
-    }
+  if (col.default?.kind === 'raw') {
+    warning = `Cannot preserve non-constant default when adding ${tableName}.${columnName} in SQLite; adding the column without a schema-level DEFAULT and backfilling existing rows.`;
+    statements.push(`UPDATE ${tableName} SET ${columnName} = ${col.default.sql} WHERE ${columnName} IS NULL`);
   }
 
-  if (col.notNull) {
-    if (canKeepNotNull) {
-      parts.push('NOT NULL');
-    } else {
-      const notNullWarning = `Cannot safely add NOT NULL column ${tableName}.${columnName} without a constant DEFAULT in SQLite; adding as nullable.`;
-      warning = warning ? `${warning} ${notNullWarning}` : notNullWarning;
-    }
+  if (col.notNull && !added.notNull) {
+    const notNullWarning = `Cannot safely add NOT NULL column ${tableName}.${columnName} without a constant DEFAULT in SQLite; adding as nullable.`;
+    warning = warning ? `${warning} ${notNullWarning}` : notNullWarning;
   }
 
   if (col.unique || col.primaryKey || col.references || (col.enum && col.enum.length)) {
     const w = `Constraints for ${tableName}.${columnName} (unique/pk/fk/check) require table rebuild; not applied in ADD COLUMN.`;
     warning = warning ? `${warning} ${w}` : w;
-  }
-
-  statements.push(parts.join(' '));
-  if (col.default?.kind === 'raw') {
-    statements.push(`UPDATE ${tableName} SET ${columnName} = ${col.default.sql} WHERE ${columnName} IS NULL`);
   }
 
   return { statements, warning };
@@ -180,9 +161,10 @@ export function addedColumnDefinition(column: Column): Column {
 export function diffSchemas(
   from: DatabaseSchema,
   to: DatabaseSchema,
-  { additiveOnly = false, canReplaceIndex }: {
+  { additiveOnly = false, canReplaceIndex, affectedTables }: {
     additiveOnly?: boolean;
     canReplaceIndex?: (table: Table, existing: Index) => boolean;
+    affectedTables?: Set<string>;
   } = {},
 ): DiffResult {
   const indexDrops: string[] = [];
@@ -196,8 +178,11 @@ export function diffSchemas(
   const fromVirtual = byName(from.virtualTables ?? []);
   for (const table of to.virtualTables ?? []) {
     const existing = fromVirtual.get(table.name);
-    if (!existing) statements.push(renderCreateVirtualTableSql(table) + ';');
-    else if (renderCreateVirtualTableSql(existing) !== renderCreateVirtualTableSql(table)) {
+    if (!existing) {
+      affectedTables?.add(table.name);
+      statements.push(renderCreateVirtualTableSql(table) + ';');
+    } else if (renderCreateVirtualTableSql(existing) !== renderCreateVirtualTableSql(table)) {
+      affectedTables?.add(table.name);
       unresolved = true;
       warnings.push(`Virtual table ${q(table.name)} changed; an explicit migration is required.`);
     }
@@ -205,6 +190,7 @@ export function diffSchemas(
 
   for (const [tname, t] of toTables) {
     if (!fromTables.has(tname)) {
+      affectedTables?.add(tname);
       statements.push(renderCreateTableSql(t) + ';');
       if (t.indexes) {
         for (const idx of t.indexes) statements.push(createIndexSql(t, idx, !additiveOnly) + ';');
@@ -218,9 +204,20 @@ export function diffSchemas(
 
     const fromCols = byName(tFrom.columns);
     const toCols = byName(tTo.columns);
+    const rename = tTo.columns.find(column => {
+      const source = column.renameFrom?.toLowerCase();
+      return source && tFrom.columns.some(existing => existing.name.toLowerCase() === source);
+    });
+    if (rename?.renameFrom) {
+      affectedTables?.add(tname);
+      unresolved = true;
+      warnings.push(`Rename ${q(tname)}.${q(rename.renameFrom)} to ${q(rename.name)} requires runtime planning. Use previewMigrations() or previewDurableObjectMigrations().`);
+      continue;
+    }
     for (const col of tTo.columns) {
       const existing = fromCols.get(col.name);
       if (!existing) {
+        affectedTables?.add(tname);
         const { statements: addStatements, warning } = safeAddColumnSql(tTo, col);
         for (const statement of addStatements) statements.push(statement + ';');
         if (warning) {
@@ -228,6 +225,7 @@ export function diffSchemas(
           unresolved = true;
         }
       } else if (columnDef(existing) !== columnDef(col)) {
+        affectedTables?.add(tname);
         unresolved = true;
         warnings.push(`Column definition changed for ${q(tname)}.${q(col.name)}; an explicit migration is required.`);
       }
@@ -238,6 +236,7 @@ export function diffSchemas(
         if (additiveOnly) {
           warnings.push(`Column ${q(tname)}.${q(colName)} was omitted from the target schema and has been preserved.`);
         } else {
+          affectedTables?.add(tname);
           statements.push(`ALTER TABLE ${q(tname)} DROP COLUMN ${q(colName)};`);
           warnings.push(`Dropping column ${q(tname)}.${q(colName)} removes existing data.${colFrom.primaryKey ? ' Ensure a new primary key is defined.' : ''}`);
         }
@@ -254,6 +253,7 @@ export function diffSchemas(
       const same = existing && sameIndexDefinition(existing, idx);
       if (existing && !same) {
         if (additiveOnly && !canReplaceIndex?.(tTo, existing)) {
+          affectedTables?.add(tname);
           unresolved = true;
           warnings.push(`Index ${q(iname)} changed; an explicit migration is required.`);
           continue;
@@ -261,18 +261,23 @@ export function diffSchemas(
         indexDrops.push(`DROP INDEX IF EXISTS ${q(iname)};`);
       }
       if (!same) {
+        affectedTables?.add(tname);
         statements.push(createIndexSql(tTo, idx, !additiveOnly) + ';');
       }
     }
 
     for (const [iname, idxFrom] of fromIdx) {
       if (!toIdx.has(iname)) {
-        if (!additiveOnly) indexDrops.push(`DROP INDEX IF EXISTS ${q(iname)};`);
+        if (!additiveOnly) {
+          affectedTables?.add(tname);
+          indexDrops.push(`DROP INDEX IF EXISTS ${q(iname)};`);
+        }
         warnings.push(`Index ${q(iname)} on ${q(tname)} referencing columns (${idxFrom.columns.map(q).join(', ')}) ${additiveOnly ? 'preserved' : 'removed'}.`);
       }
     }
 
     if (JSON.stringify(tTo.checks ?? []) !== JSON.stringify(tFrom.checks ?? [])) {
+      affectedTables?.add(tname);
       unresolved = true;
       warnings.push(`CHECK constraints changed for table ${q(tname)}; full table rebuild required.`);
     }

@@ -305,9 +305,9 @@ describe('JSON path — update writes', () => {
       .where({ kind: 'click' })
       .update({ 'payload.audited': true });
     expect(m.lastSql()).toBe(
-      "UPDATE events SET payload = json_set(payload, '$.audited', ?) WHERE kind = ?"
+      "UPDATE events SET payload = json_set(payload, '$.audited', json(?)) WHERE kind = ?"
     );
-    expect(m.lastParams()).toEqual([true, 'click']);
+    expect(m.lastParams()).toEqual(['true', 'click']);
   });
 });
 

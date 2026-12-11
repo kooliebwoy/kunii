@@ -74,8 +74,18 @@ require a future coordinated rebuild of dependent tables because D1 deferral doe
 not suppress cascading deletes. Adopted schemas require accurate introspection
 before they can participate in automatic rebuilds.
 
+Kunii accepts both constraint orders emitted by its current and earlier column-addition SQL for a literal default with `NOT NULL`. A later rebuild can change the default of such a column while preserving values already stored in it.
+
 Native rename preserves SQLite-managed dependencies. Simultaneous renames and
 definition changes that cannot be verified against the prior definition fail.
+
+## Previewing the live plan
+
+On D1, use `runtime.previewMigration(env, 'DB')`. Inside a Durable Object, use `previewDurableObjectMigrations(ctx.storage, schema)`. Custom adapters can call `previewMigrations({ execute, client, schema })`, with the same execution capabilities used for migration.
+
+The preview reads the same live schema and history as the runtime planner. It returns the ordered application statements, affected tables, current and target schema versions, and any warnings or blockers. Versions are `null` when there is no recorded or requested schema version. Previewing also works on fresh databases and legacy history tables without setting up migration metadata. Internal history writes are outside the returned application statements.
+
+A preview reflects the database at inspection time. Constraint checks performed when SQLite copies rows and changes from concurrent deployments can still affect execution.
 
 ## Execution and performance
 

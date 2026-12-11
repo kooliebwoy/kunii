@@ -2,7 +2,7 @@ import type { DatabaseSchema } from '../schema.js';
 import { q } from './generator.js';
 
 /** Model native renames so the remaining diff sees the names SQLite will use. */
-export function planColumnRenames(current: DatabaseSchema, target: DatabaseSchema) {
+export function planColumnRenames(current: DatabaseSchema, target: DatabaseSchema, affectedTables: Set<string>) {
   const schema = structuredClone(current);
   const statements: string[] = [];
   for (const table of target.tables) {
@@ -19,8 +19,9 @@ export function planColumnRenames(current: DatabaseSchema, target: DatabaseSchem
       if (!live) continue;
       const source = live.columns.find(candidate => candidate.name.toLowerCase() === sourceName);
       const destination = live.columns.find(candidate => candidate.name.toLowerCase() === column.name.toLowerCase());
-      if (source && destination) throw new Error(`Cannot rename ${q(table.name)}.${q(source.name)}: ${q(column.name)} also exists`);
       if (!source) continue;
+      affectedTables.add(table.name);
+      if (destination) throw new Error(`Cannot rename ${q(table.name)}.${q(source.name)}: ${q(column.name)} also exists`);
       statements.push(`ALTER TABLE ${q(table.name)} RENAME COLUMN ${q(source.name)} TO ${q(column.name)};`);
       source.name = column.name;
       for (const index of live.indexes ?? []) {

@@ -1,5 +1,15 @@
 # Kunii changelog
 
+## 0.2.0
+
+- Schema-aware queries now infer selected and returned fields. Stricter inputs
+  check filters, sorting, includes, inserts, and upsert conflict targets.
+- Preview ordered SQL and bindings with `toSQL()` and `previewBatch()`.
+- Preview the live migration plan without writes on D1 and Durable Object
+  SQLite. Shared-default upgrades preserve existing values and constraints.
+- Batch inserts can depend on an immediately preceding update with
+  `ifPreviousUpdateMatched`. An insert failure rolls back the update.
+
 ## 0.1.0
 
 ### Breaking changes
@@ -14,6 +24,8 @@
 - Eager loading follows declared foreign keys in either direction, keeps
   automatically selected matching keys out of results, and reports related-query
   failures with the relation name and database error.
+
+The following entries are from the earlier `@kuratchi/orm` monorepo package.
 
 ## 0.2.3
 

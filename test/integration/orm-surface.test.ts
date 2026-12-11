@@ -5,8 +5,100 @@
  * semantically correct, not just textually correct.
  */
 
+import { env } from 'cloudflare:workers';
 import { describe, it, expect, beforeEach } from 'vitest';
-import { backends } from './setup.js';
+import { initKuniiORM } from '../../src/index.js';
+import { runConditionalBatch, runTypedProjection, runTypedWrites, testSchema } from './fixture-worker.js';
+import { backends, setupD1 } from './setup.js';
+
+it.each(['D1', 'Durable Object'] as const)('%s executes the typed filter, sort, and nested projection', async backend => {
+  let result: Awaited<ReturnType<typeof runTypedProjection>>;
+  if (backend === 'D1') {
+    await setupD1();
+    const runtime = initKuniiORM({ DB: testSchema });
+    result = await runTypedProjection(runtime.db(env, 'DB'));
+  } else {
+    const stub = env.TEST_DO.get(env.TEST_DO.newUniqueId());
+    result = await stub.runTypedProjection();
+  }
+
+  expect(result).toEqual({ success: true, data: [{
+    displayName: 'Ada', tier: 'pro', posts: [{ title: 'New', published: 1, comments: [{ body: 'Published' }] }],
+  }] });
+});
+
+it.each(['D1', 'Durable Object'] as const)('%s previews and executes the same typed writes and batches', async backend => {
+  let result: Awaited<ReturnType<typeof runTypedWrites>>;
+  if (backend === 'D1') {
+    await setupD1();
+    const runtime = initKuniiORM({ DB: testSchema });
+    result = await runTypedWrites(runtime.db(env, 'DB'));
+  } else {
+    result = await env.TEST_DO.get(env.TEST_DO.newUniqueId()).runTypedWrites();
+  }
+
+  expect(result.before.data).toBe(0);
+  expect(result.insertPreview).toEqual({
+    sql: "INSERT INTO users (id, email, name, meta, tier) VALUES (?, ?, ?, ?, 'free'), (?, ?, ?, ?, ?) RETURNING id, tier, name",
+    params: [11, 'draft@example.com', null, '{"keep":"original","flags":{"reviewed":false}}', 12, 'published@example.com', null, null, 'pro'],
+  });
+  expect(result.inserted.data).toEqual([{ id: 11, tier: 'free', name: null }, { id: 12, tier: 'pro', name: null }]);
+  expect(result.upsertPreview).toEqual({
+    sql: "INSERT INTO users (id, email) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET tier = ?, meta = json_set(meta, '$.flags.reviewed', json(?)) RETURNING id, tier",
+    params: [11, 'draft@example.com', 'enterprise', 'true'],
+  });
+  expect(result.upserted.data).toEqual([{ id: 11, tier: 'enterprise' }]);
+  expect(result.updatePreview).toEqual({
+    sql: "UPDATE users SET meta = json_set(meta, '$.notes[0]', ?) WHERE id = ? RETURNING meta", params: ['ready', 11],
+  });
+  expect(result.updated.data).toEqual([{ meta: { keep: 'original', flags: { reviewed: true }, notes: ['ready'] } }]);
+  expect(result.batchPreview).toEqual([
+    { sql: 'INSERT INTO users (id, email) VALUES (?, ?) RETURNING id', params: [13, 'batch@example.com'] },
+    { sql: "UPDATE users SET meta = json_set(meta, '$.flags.approved', json(?)) WHERE id = ? RETURNING meta", params: ['true', 11] },
+  ]);
+  expect(result.invalidBatch).toEqual({ success: false, results: [], error: 'update() requires a where clause' });
+  expect(result.discarded).toBe(false);
+  expect(result.committed.success).toBe(true);
+  expect(result.committed.results[0].data).toEqual([{ id: 13 }]);
+  const final = { meta: { keep: 'original', flags: { reviewed: true, approved: true }, notes: ['ready'] } };
+  expect(result.committed.results[1].data).toEqual([final]);
+  expect(result.failedCommit).toMatchObject({ success: false, error: expect.stringMatching(/UNIQUE constraint failed/) });
+  expect(result.rolledBack).toBe(true);
+  expect(result.final.data).toEqual(final);
+});
+
+it.each(['D1', 'Durable Object'] as const)('%s gates a dependent insert on its update and rolls back failures', async backend => {
+  let result: Awaited<ReturnType<typeof runConditionalBatch>>;
+  if (backend === 'D1') {
+    await setupD1();
+    result = await runConditionalBatch(initKuniiORM({ DB: testSchema }).db(env, 'DB'));
+  } else {
+    result = await env.TEST_DO.get(env.TEST_DO.newUniqueId()).runConditionalBatch();
+  }
+
+  expect(result.preview).toEqual([
+    { sql: "UPDATE posts SET meta = json_set(meta, '$.reviewed', json(?)) WHERE (id = ?) AND (userId = ?)", params: ['true', 11, 1] },
+    {
+      sql: 'INSERT INTO events (id, userId, kind, payload) SELECT * FROM (VALUES (?, ?, ?, ?), (?, ?, ?, ?)) WHERE changes() > 0 RETURNING id, payload',
+      params: [92, 1, 'reviewed', '{"postId":11}', 93, 1, 'reviewed', '{"postId":11}'],
+    },
+  ]);
+  expect(result.before.data).toBe(0);
+  expect(result.skipped.success).toBe(true);
+  expect(result.skipped.results).toHaveLength(3);
+  expect(result.skipped.results[2].data).toEqual([]);
+  expect(result.afterSkip.data).toEqual({ meta: { reviewed: false, keep: 'original' } });
+  expect(result.committed.success).toBe(true);
+  expect(result.committed.results[1].data).toEqual([
+    { id: 92, payload: { postId: 11 } },
+    { id: 93, payload: { postId: 11 } },
+  ]);
+  expect(result.sameValue.success).toBe(true);
+  expect(result.sameValue.results[1].data).toEqual([{ id: 95, payload: { postId: 11 } }]);
+  expect(result.failed).toMatchObject({ success: false, results: [], error: expect.stringMatching(/UNIQUE constraint failed/) });
+  expect(result.final.data).toEqual({ meta: { reviewed: true, keep: 'original' } });
+  expect(result.events.data).toEqual([{ id: 90 }, { id: 92 }, { id: 93 }, { id: 95 }]);
+});
 
 for (const backend of backends) {
   describe(`[${backend.name}] insert / read`, () => {

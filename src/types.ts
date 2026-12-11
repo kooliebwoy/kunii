@@ -86,6 +86,15 @@ export type SqlExecutor = (sql: string, params?: any[]) => Promise<QueryResult<a
 
 export type SqlCondition = { query: string; params?: any[] };
 
+/** A SQLite statement and its ordered bindings, before transport conversion. */
+export type SqlStatement = { sql: string; params: unknown[] };
+export type SelectPreview = SqlStatement & { deferredIncludes?: string[] };
+export type WritePreview<Row = any> =
+  | { insert: WriteValues<Row> | readonly WriteValues<Row>[] }
+  | { upsert: UpsertOptions<Row> }
+  | { update: WriteValues<Row> }
+  | { delete: true };
+
 // ── Full DB Client (native D1 APIs) ─────────────────────────
 
 export interface FullDbClient {
@@ -201,7 +210,10 @@ export interface Table<Row = any> {
    * Pass column names to narrow the projection; omit for `RETURNING *`.
    * JSON columns are still parsed back to objects on read.
    */
-  returning(cols?: string[]): Table<Row>;
+  returning(cols?: readonly string[]): Table<Row>;
+  /** Compile the SELECT used by many(), or an explicit write, without executing it. */
+  toSQL(): SelectPreview;
+  toSQL(write: WritePreview<Row>): SqlStatement | undefined;
 
   // ── Terminals ──────────────────────────────────────────
   many(): Promise<QueryResult<Row[]>>;
@@ -218,7 +230,7 @@ export interface Table<Row = any> {
   /** MAX(col) — returns the maximum value, or null when no rows match. */
   max(column: string): Promise<QueryResult<any>>;
   distinct(column: string): Promise<QueryResult<any[]>>;
-  insert(values: WriteValues<Row> | WriteValues<Row>[]): Promise<QueryResult<Row | Row[]>>;
+  insert(values: WriteValues<Row> | readonly WriteValues<Row>[]): Promise<QueryResult<Row | Row[]>>;
   /** Updates rows matching the chain's where clause. Requires a where. */
   update(values: WriteValues<Row>): Promise<QueryResult<any>>;
   /** Deletes rows matching the chain's where clause. Requires a where. */
@@ -238,8 +250,8 @@ export interface Table<Row = any> {
 }
 
 export type UpsertOptions<Row = any> = {
-  values: WriteValues<Row> | WriteValues<Row>[];
-  onConflict: string | string[];
+  values: WriteValues<Row> | readonly WriteValues<Row>[];
+  onConflict: string | readonly string[];
   update: 'all' | 'ignore' | WriteValues<Row>;
 };
 
@@ -259,6 +271,11 @@ export type TableQuery<Row = any> = Table<Row>;
 // Each terminal returns a Promise<void> for ergonomics; the actual
 // affected-row metadata is in the batch result.
 
+export interface BatchInsertOptions {
+  /** Insert only if the immediately preceding staged UPDATE affected at least one row. */
+  ifPreviousUpdateMatched?: boolean;
+}
+
 export interface BatchTable {
   // Chain methods (return same shape so the rest of the chain works).
   where(filter: Where): BatchTable;
@@ -270,10 +287,10 @@ export interface BatchTable {
   groupBy(cols: string | string[]): BatchTable;
   having(filter: Where): BatchTable;
   sql(condition: SqlCondition): BatchTable;
-  returning(cols?: string[]): BatchTable;
+  returning(cols?: readonly string[]): BatchTable;
 
   // Write terminals — stage and return.
-  insert(values: any | any[]): Promise<void>;
+  insert(values: any | any[], options?: BatchInsertOptions): Promise<void>;
   update(values: Record<string, any>): Promise<void>;
   delete(): Promise<void>;
   upsert(opts: UpsertOptions): Promise<void>;
@@ -283,7 +300,7 @@ export type BatchTransaction = Record<string, BatchTable>;
 
 export interface BatchResult {
   success: boolean;
-  /** Per-statement results, one entry per terminal call inside the batch. */
+  /** Results for the statements sent to SQLite, in execution order. */
   results: QueryResult<any>[];
   error?: string;
 }
@@ -297,6 +314,8 @@ export type BatchCallback = (tx: BatchTransaction) => Promise<void> | void;
  */
 export type OrmClient = Record<string, Table> & {
   batch(callback: BatchCallback): Promise<BatchResult>;
+  /** Run the staging callback and return its statements without sending them to SQLite. */
+  previewBatch(callback: BatchCallback): Promise<SqlStatement[]>;
 };
 
 // ── Adapter Config (advanced — custom executors only) ────────

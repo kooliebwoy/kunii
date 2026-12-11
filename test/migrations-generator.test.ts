@@ -4,6 +4,15 @@ import type { DatabaseSchema } from '../src/schema.js';
 import { buildInitialSql, diffSchemas } from '../src/migrations/generator.js';
 
 describe('migration SQL generation', () => {
+  it('leaves a declared rename for live planning instead of emitting add and drop', () => {
+    const from: DatabaseSchema = { name: 'app', tables: [{ name: 'todos', columns: [{ name: 'summary', type: 'text', notNull: true }] }] };
+    const to: DatabaseSchema = { ...from, tables: [{ name: 'todos', columns: [{ name: 'title', type: 'text', notNull: true, renameFrom: 'summary' }] }] };
+    const plan = diffSchemas(from, to);
+    expect(plan.statements).toEqual([]);
+    expect(plan.unresolved).toBe(true);
+    expect(plan.warnings).toEqual([expect.stringContaining('requires runtime planning')]);
+  });
+
   it('rebuilds changed indexes offline and treats omitted unique as false', () => {
     const from: DatabaseSchema = {
       name: 'app',

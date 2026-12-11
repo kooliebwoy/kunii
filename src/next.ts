@@ -43,7 +43,7 @@ async function getOpenNextEnv(): Promise<KuniiEnv> {
   throw new Error('[kunii/next] getCloudflareContext() did not return an env object.');
 }
 
-export function initKuniiORM<Schemas extends KuniiSchemas>(
+export function initKuniiORM<const Schemas extends KuniiSchemas>(
   schemas: Schemas,
   options: NextOrmInitOptions = {},
 ) {

@@ -1,8 +1,8 @@
 import type { KuniiSchema } from '../schema.js';
-import { runMigrationsSync, type MigrateResult } from './runner.js';
+import { previewMigrationsSync, runMigrationsSync, type MigrateOptions, type MigrateResult, type MigrationPreview } from './runner.js';
 
 /** Adapt synchronous DO SQLite operations to the shared migration engine. */
-export function runDurableObjectMigrations(storage: any, schema: KuniiSchema): MigrateResult {
+function durableObjectOptions(storage: any, schema: KuniiSchema): MigrateOptions {
   const sql = storage?.sql ?? storage;
   if (typeof sql?.exec !== 'function') throw new Error('Expected Durable Object storage or SqlStorage');
   const transaction = typeof storage?.transactionSync === 'function'
@@ -22,5 +22,14 @@ export function runDurableObjectMigrations(storage: any, schema: KuniiSchema): M
     batch: (statements: { statement: string; params: any[] }[]) =>
       transaction(() => statements.map(statement => execute(statement.statement, statement.params))),
   } : undefined;
-  return runMigrationsSync({ execute, client, schema });
+  return { execute, client, schema };
+}
+
+export function runDurableObjectMigrations(storage: any, schema: KuniiSchema): MigrateResult {
+  return runMigrationsSync(durableObjectOptions(storage, schema));
+}
+
+/** Pass DurableObjectStorage to inspect the plan with transactionSync capabilities. */
+export function previewDurableObjectMigrations(storage: any, schema: KuniiSchema): MigrationPreview {
+  return previewMigrationsSync(durableObjectOptions(storage, schema));
 }

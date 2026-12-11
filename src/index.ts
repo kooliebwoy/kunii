@@ -34,16 +34,18 @@ export type {
 // name. Both are defined types — there is no runtime collision.
 export type { Table as SchemaTable } from './schema.js';
 export { isDatabaseSchema } from './schema.js';
+export type { SchemaQueryClient, TypedQueryClient, TypedTable } from './query-types.js';
 
 // Types
 export type {
   Primitive, Where, WhereValue, WhereOperators, OrderBy, OrderItem, FindManyOptions,
   QueryResult, SqlExecutor, SqlCondition, FullDbClient, OrmClient, IncludeSpec, IncludeConfig,
+  SqlStatement, SelectPreview, WritePreview,
   Table, UpsertOptions, SelectSpec, SelectColumn,
   // Deprecated aliases — both resolve to Table.
   TableApi, TableQuery,
   // Batch.
-  BatchTable, BatchTransaction, BatchCallback, BatchResult,
+  BatchTable, BatchTransaction, BatchCallback, BatchResult, BatchInsertOptions,
   OrmAdapterConfig, ExecutorAdapterConfig,
 } from './types.js';
 

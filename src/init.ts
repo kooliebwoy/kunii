@@ -6,15 +6,16 @@
  */
 
 import { autoMigrate, kunii } from './orm.js';
-import { runMigrations, type MigrateResult } from './migrations/runner.js';
+import { previewMigrations, runMigrations, type MigrateResult, type MigrationPreview } from './migrations/runner.js';
 import type { KuniiSchema } from './schema.js';
-import type { FullDbClient, OrmClient, SqlExecutor } from './types.js';
+import type { FullDbClient, SqlExecutor } from './types.js';
+import type { SchemaQueryClient } from './query-types.js';
 
 export type { KuniiSchema } from './schema.js';
 export type KuniiSchemas = Record<string, KuniiSchema>;
 export type KuniiEnv = Record<string, any>;
 export type KuniiClients<Schemas extends KuniiSchemas> = {
-  [Name in keyof Schemas]: OrmClient;
+  [Name in keyof Schemas]: SchemaQueryClient<Schemas[Name]>;
 };
 
 export interface KuniiInitOptions {
@@ -28,8 +29,10 @@ export interface KuniiRuntime<Schemas extends KuniiSchemas> {
   migrate(env: KuniiEnv): Promise<void>;
   /** Run migrations once per isolate and return the result for each binding. */
   migrateOnce(env: KuniiEnv): Promise<Record<string, MigrateResult>>;
+  /** Preview the live migration plan for one binding without writing to the database. */
+  previewMigration<Name extends keyof Schemas & string>(env: KuniiEnv, bindingName: Name): Promise<MigrationPreview>;
   /** Create one ORM client for a binding. This does not run DDL. */
-  db<Name extends keyof Schemas & string>(env: KuniiEnv, bindingName: Name): OrmClient;
+  db<Name extends keyof Schemas & string>(env: KuniiEnv, bindingName: Name): KuniiClients<Schemas>[Name];
   /** Create ORM clients for every configured binding. This does not run DDL. */
   clients(env: KuniiEnv): KuniiClients<Schemas>;
   /** Testing/dev helper for clearing this runtime's in-isolate migration cache. */
@@ -117,7 +120,7 @@ function cacheForBinding(cache: MigrationCache, binding: object): Map<string, Pr
   return byName;
 }
 
-export function initKuniiORM<Schemas extends KuniiSchemas>(
+export function initKuniiORM<const Schemas extends KuniiSchemas>(
   schemas: Schemas,
   options: KuniiInitOptions = {},
 ): KuniiRuntime<Schemas> {
@@ -152,7 +155,7 @@ export function initKuniiORM<Schemas extends KuniiSchemas>(
   const db = <Name extends keyof Schemas & string>(
     env: KuniiEnv,
     bindingName: Name,
-  ): OrmClient => {
+  ): KuniiClients<Schemas>[Name] => {
     const binding = getD1Binding(env, bindingName, options.label);
     return kunii(binding, schemas[bindingName]);
   };
@@ -160,7 +163,7 @@ export function initKuniiORM<Schemas extends KuniiSchemas>(
   const clients = (env: KuniiEnv): KuniiClients<Schemas> => {
     const out: Partial<KuniiClients<Schemas>> = {};
     for (const bindingName of bindingNames) {
-      out[bindingName as keyof Schemas] = db(env, bindingName) as any;
+      out[bindingName] = db(env, bindingName);
     }
     return out as KuniiClients<Schemas>;
   };
@@ -169,6 +172,10 @@ export function initKuniiORM<Schemas extends KuniiSchemas>(
     schemas,
     migrate,
     migrateOnce,
+    previewMigration(env, bindingName) {
+      const binding = getD1Binding(env, bindingName, options.label);
+      return previewMigrations({ ...d1Executor(binding), schema: schemas[bindingName] });
+    },
     db,
     clients,
     resetMigrationCache() {
@@ -177,10 +184,10 @@ export function initKuniiORM<Schemas extends KuniiSchemas>(
   };
 }
 
-export function initKuniiDO(
+export function initKuniiDO<const S extends KuniiSchema>(
   storageOrSql: any,
-  schema: KuniiSchema,
-): OrmClient {
+  schema: S,
+): SchemaQueryClient<S> {
   autoMigrate(storageOrSql, schema);
   const sql = typeof storageOrSql?.sql?.exec === 'function' ? storageOrSql.sql : storageOrSql;
   return kunii(sql, schema);

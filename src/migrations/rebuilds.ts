@@ -14,13 +14,14 @@ export function* planTableRebuilds(
   execute: MigrationExecutor,
   current: DatabaseSchema,
   target: DatabaseSchema,
-  previous: DatabaseSchema | undefined,
+  previous: DatabaseSchema,
+  affectedTables: Set<string>,
 ): MigrationSteps<string[]> {
   const statements: string[] = [];
   let dependencies: { parents: Set<string>; viewTokens: Set<string> } | undefined;
   for (const desired of target.tables) {
     const live = current.tables.find(table => table.name === desired.name);
-    const prior = previous?.tables.find(table => table.name === desired.name);
+    const prior = previous.tables.find(table => table.name === desired.name);
     if (!live || !prior) continue;
     const changed = desired.columns.some(column => {
       const existing = live.columns.find(candidate => candidate.name === column.name);
@@ -29,6 +30,7 @@ export function* planTableRebuilds(
           column.enum?.length || (column.notNull && (!column.default || column.default.kind !== 'value' || column.default.value === null)));
     }) || JSON.stringify(live.checks ?? []) !== JSON.stringify(desired.checks ?? []);
     if (!changed) continue;
+    affectedTables.add(desired.name);
 
     const fail = (reason: string): never => {
       throw new Error(`Cannot automatically rebuild ${q(desired.name)}: ${reason}`);

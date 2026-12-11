@@ -1,7 +1,7 @@
 import { env } from 'cloudflare:workers';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { hasPendingMigrations, runMigrations } from '../../src/migrations/index.js';
+import { hasPendingMigrations, previewMigrations, runMigrations } from '../../src/migrations/index.js';
 import { initKuniiORM } from '../../src/init.js';
 import type { KuniiColumnDefinition, KuniiSchemaDefinition, KuniiTableDefinition } from '../../src/schema.js';
 
@@ -383,6 +383,24 @@ describe('runtime migrations on Cloudflare SQLite backends', () => {
     await execute('DROP TABLE IF EXISTS accounts');
     await execute('DROP TABLE IF EXISTS _kuratchi_migrations');
   });
+
+  it('previews initial statements without bootstrapping migration history', async () => {
+    const execute = d1Executor(env.DB);
+    const target = schema(1);
+    const plan = await previewMigrations({
+      schema: target,
+      execute(sql, params) {
+        if (!/^(SELECT|PRAGMA)\b/i.test(sql)) throw new Error(`Unexpected write: ${sql}`);
+        return execute(sql, params);
+      },
+    });
+    expect(plan).toMatchObject({
+      currentVersion: null, targetVersion: 1, affectedTables: ['accounts'], blockers: [], recordsMigration: true,
+      statements: [expect.stringMatching(/^CREATE TABLE IF NOT EXISTS "accounts"/)],
+    });
+    expect((await execute("SELECT name FROM sqlite_master WHERE name IN ('accounts', '_kuratchi_migrations')")).data).toEqual([]);
+  });
+
   it('preserves data on rollback and when a column is renamed', async () => {
     const execute = d1Executor(env.DB);
     const client = d1RawClient(env.DB);
@@ -420,6 +438,14 @@ describe('runtime migrations on Cloudflare SQLite backends', () => {
     )`);
     await execute("INSERT INTO _kuratchi_migrations VALUES ('adopt', 4, 'old', 1)");
     const target: KuniiSchemaDefinition = { name: 'adopt', version: 2, tables: { order: { columns: { id: { type: 'integer', primaryKey: true }, extra: { type: 'text' } } } } };
+    expect(await previewMigrations({ execute, schema: target })).toMatchObject({
+      currentVersion: null, targetVersion: 2, affectedTables: ['order'], blockers: [],
+      statements: ['ALTER TABLE "order" ADD COLUMN "extra" TEXT;'],
+    });
+    expect((await execute('PRAGMA table_info(_kuratchi_migrations)')).data.map(row => row.name)).toEqual([
+      'schema_name', 'version', 'schema_hash', 'statements_run',
+    ]);
+    expect((await execute('SELECT version FROM _kuratchi_migrations')).data).toEqual([{ version: 4 }]);
     const result = await runMigrations({ execute, schema: target });
     expect(result.statementsRun).toBe(1);
     expect(result.warnings.join(' ')).not.toContain('unrelated');

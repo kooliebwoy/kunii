@@ -384,23 +384,51 @@ await db.users.include({
 
 ## Writes, Upserts & Atomic Batches
 
-```ts
-// returning() — get inserted/updated/deleted rows in one round-trip
-const { data } = await db.users.returning(['id', 'email']).insert({ email: 'ada@example.com' });
+With a typed schema, inserts and upserts check required columns, nullable fields, and enum values. Omit a column to use its schema default or generated integer primary key. An explicit `null` is accepted for nullable columns. An upsert can target a primary key, unique column, or composite unique index.
 
-// upsert() — INSERT ... ON CONFLICT DO UPDATE / DO NOTHING
+```ts
+// data contains an array of { id, email } rows on success
+const { data } = await db.users.returning(['id', 'email'])
+  .insert({ email: 'ada@example.com', meta: {} });
+
 await db.users.upsert({
   values: { id: 1, email: 'ada@example.com', tier: 'pro' },
   onConflict: 'id',
-  update: 'all', // or 'ignore' | { tier: 'pro', 'meta.upgraded': true }
+  update: { tier: 'pro', 'meta.upgraded': true },
 });
 
-// db.batch() — single HTTP round-trip on D1, transactionSync on Durable Objects
-const batchResult = await db.batch(async (tx) => {
+const stage = (async tx => {
   await tx.users.where({ id: 1 }).update({ tier: 'pro' });
-  await tx.todos.insert({ userId: 1, title: 'Onboarding complete' });
-});
+  await tx.todos.insert(
+    { userId: 1, title: 'Onboarding complete' },
+    { ifPreviousUpdateMatched: true },
+  );
+}) satisfies Parameters<typeof db.batch>[0];
+const statements = await db.previewBatch(stage);
+const batchResult = await db.batch(stage);
 ```
+
+`returning()` without a column list returns the full row. JSON path updates check the root against declared JSON columns and accept JSON values such as strings, booleans, arrays, and objects. In a batch, calls on `tx` stage writes. `batch()` executes them atomically on D1 and on Durable Objects with `transactionSync`. `previewBatch()` returns the same statements and bindings in order without sending them to the database.
+
+Use `ifPreviousUpdateMatched: true` on an insert immediately after its update. SQLite inserts the rows only if the update affected a row. The option works with bulk inserts and `returning()`, which returns an empty array when the insert is skipped. A failed dependent insert rolls back the update. Conditional inserts require native D1 batch support or a Durable Object initialized with `ctx.storage` for `transactionSync`.
+
+### Preview SQL and bindings
+
+Call `toSQL()` to inspect the SELECT compiled for `many()`. Pass a write operation to preview the corresponding insert, upsert, update, or delete on the same builder. The preview uses the execution compiler and returns `{ sql, params }` with bindings in placeholder order.
+
+```ts
+const query = db.users.where({ id: 1 }).select(['id', 'email']);
+const read = query.toSQL();
+
+const write = db.users.where({ id: 1 }).returning(['id'])
+  .toSQL({ update: { 'meta.upgraded': true } });
+// {
+//   sql: "UPDATE users SET meta = json_set(meta, '$.upgraded', json(?)) WHERE id = ? RETURNING id",
+//   params: ['true', 1],
+// }
+```
+
+For eager loads, the SELECT preview also lists `deferredIncludes` whose bindings depend on rows returned by the first query. A preview throws for a statement Kunii cannot stage and returns `undefined` for an empty bulk write. Database constraints are checked during execution.
 
 > 📖 See [Writes and Transactions](https://kuratchi.dev/docs/kunii/writes-and-transactions) for details.
 
@@ -435,7 +463,22 @@ const topAuthors = await db.posts
 
 ## Type Generation (`@kuratchi/kunii/codegen`)
 
-Generate a `.d.ts` file from your TypeScript schema or a normalized `DatabaseSchema` for row types:
+Plain TypeScript schemas declared with `as const satisfies KuniiSchemaDefinition` infer query types directly. The schema guides filter and sort fields, enum values, and includes. A projection narrows `data` on `many()`, `first()`, and `one()`.
+
+```ts
+const db = kunii(env.DB, appSchema);
+const { data } = await db.todos
+  .where({ done: false })
+  .orderBy({ created_at: 'desc' })
+  .select(['id', 'title'])
+  .include({ owner: { table: 'users', select: ['email'] } })
+  .many();
+// data?.[0] has id, title, and owner. owner can be undefined.
+```
+
+Object selections infer aliases and aggregate results. JSON-path results are `unknown` until narrowed by the caller. An integer-backed boolean column accepts boolean filters and returns its stored numeric value. For filters built dynamically at runtime, pass an explicitly typed `Where` object.
+
+Use code generation for a runtime-built schema or to supply application types for whole JSON columns on the main row. The generator accepts your TypeScript schema or a normalized `DatabaseSchema` and emits a typed client with its relation metadata:
 
 ```ts
 import { generateTypes } from '@kuratchi/kunii/codegen';
@@ -477,31 +520,33 @@ The D1 migrator creates missing tables, columns, and indexes. It preserves colum
 
 Increase `schema.version` for forward deployments. Kunii skips versions older than its recorded snapshot. With a native D1 binding, a newer version can also replace an index that Kunii created and whose live definition still matches its recorded definition. D1 commits the replacement and migration history together. Legacy history is upgraded in place. Deploy this version of Kunii to every active Worker before relying on rollback protection.
 
-For custom or CI/BYO migration workflows, use `@kuratchi/kunii/migrations` directly:
+Preview a migration against the database you plan to upgrade. The preview uses the runtime planner and returns the recorded and target schema versions, affected tables, ordered application statements, warnings, and blockers. It reads the live schema and history without creating or updating either.
 
 ```ts
-import {
-  buildInitialSql,
-  buildDiffSql,
-  diffSchemas,
-  runMigrations,
-  hasPendingMigrations,
-} from '@kuratchi/kunii/migrations';
+import { initKuniiORM } from '@kuratchi/kunii';
+import { previewDurableObjectMigrations } from '@kuratchi/kunii/migrations';
 
-// Generate initial CREATE TABLE / CREATE INDEX / CREATE VIRTUAL TABLE SQL
-const initialSql = buildInitialSql(appSchema);
+const runtime = initKuniiORM({ DB: appSchema });
+const d1Plan = await runtime.previewMigration(env, 'DB');
 
-// Diff two schemas for upgrade SQL and safety warnings
-const { sql: upgradeSql, warnings } = buildDiffSql(previousSchema, appSchema);
-
-// Or run tracked runtime migrations manually
-// Pass the native binding to apply schema changes and history atomically.
-await runMigrations({
-  execute: (sql, params) => env.DB.prepare(sql).bind(...(params || [])).all(),
-  schema: appSchema,
-  client: env.DB,
-});
+// Inside a Durable Object, pass storage so the planner sees transactionSync.
+const objectPlan = previewDurableObjectMigrations(ctx.storage, appSchema);
 ```
+
+Inspect `blockers` before deploying. `recordsMigration` also covers changes that only advance the schema version. `unresolved` means some requested changes would remain pending. Execution can still fail if rows violate a new constraint or the database changes after inspection.
+
+For initial DDL or an offline comparison of two declarations, normalize the schemas first. The static diff warns when a rename needs runtime planning.
+
+```ts
+import { validateSchema } from '@kuratchi/kunii';
+import { buildInitialSql, buildDiffSql } from '@kuratchi/kunii/migrations';
+
+const effective = validateSchema(appSchema);
+const initialSql = buildInitialSql(effective);
+const offlineDiff = buildDiffSql(validateSchema(previousSchema), effective);
+```
+
+For a custom executor, `previewMigrations({ execute, client, schema })` inspects the live plan and `runMigrations({ execute, client, schema })` applies it. Include the native client so the planner can use atomic operations such as renames and rebuilds.
 
 ### Dev-mode Schema Drift Check & Legacy Helpers
 

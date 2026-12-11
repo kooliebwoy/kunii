@@ -11,14 +11,14 @@ Kuratchi's own product goals, not from upstream parity.
 
 ## Agent-first schema and query DX
 
-**Status** — Plain TypeScript is the schema authoring format. Eager loading uses declared foreign keys and keeps projection keys private. The next step is the type-checking portion of the query slice.
+**Status** — The agent evaluation and conditional batch follow-up are complete. D1 and Durable Object SQLite can gate a dependent insert on the preceding update inside the same transaction.
 
 **Outcome** — An agent can open an application's schema and one nearby query, implement a routine database change with Kunii, and verify the result. The typed Kunii query API should be the shortest reliable path for the supported tasks. Runtime performance is outside this workstream.
 
 ### Scope and decisions
 
 - Use named table and column objects for authored schemas. `validateSchema` checks a schema and returns the effective `DatabaseSchema` without a database. Query initialization, code generation, and migrations use that model. An inspection command that prints the effective schema and initial DDL remains planned.
-- Build stricter query types from the current code generator and normalized schema. Start with field names, filter values, sort keys, relation names, and projected result types. Preserve the existing fluent API, public adapters, and D1 and Durable Object migration behavior. Keep supported dynamic filters and JSON paths usable as this typed path expands.
+- Infer query types directly from literal TypeScript schemas. Code generation supplies the same metadata for runtime-built schemas or applications that specify JSON shapes. The typed path checks read fields, enum values, sorts, includes, and write inputs. `Where` remains available for runtime-built filters.
 - Treat changes in effective columns, defaults, constraints, or rename hints as migration changes. The corrected README enum example now matches the tested grammar. Existing databases that lack the constraint need a forward migration to add it.
 - Export reusable table and column definitions from separate TypeScript files. Assemble them under one schema name and version. A table can apply a local override to a shared column with ordinary object composition.
 
@@ -27,9 +27,10 @@ Kuratchi's own product goals, not from upstream parity.
 | Milestone | Status | Evidence required to mark done |
 | --- | --- | --- |
 | 0. Adopt plain TypeScript schema authoring | Done | The public entry points use the new definitions, the string parser and mixins are retired, and the README and fixtures use the new format. Verified with the schema authoring unit tests and the D1 and Durable Object migration parity suite. |
-| 1. Ship one typed query slice | In progress | Eager loading now follows declared foreign keys, keeps matching keys internal, and surfaces failed related queries on D1 and Durable Object SQLite. Next, type-check field names, enum filters, relation names, and projected result types. |
-| 2. Extend the typed path | Planned | Cover insert defaults and nullability, upsert and returning, JSON path updates, and batches. Verify errors and results on both backends. Provide a development-only way to inspect compiled SQL and ordered bindings without executing a query. Document a single canonical example for each supported task. |
-| 3. Verify agent outcomes | Planned | Run the schema and query tasks with agents and verify their effective schema, results, and migration behavior. Record any silent regressions, unclear diagnostics, or gaps that require raw SQL. |
+| 1. Ship one typed query slice | Done | Authored and generated types check filters, sorts, and nested includes. Array and object selections infer the result shape for `many()`, `first()`, and `one()`. Compile-time fixtures check invalid inputs and omitted fields. D1 and Durable Object SQLite return identical results for a query with an enum filter, sorting, an aliased projection, and nested includes. |
+| 2. Extend the typed path | Done | [Type checks](test/typecheck/schema-query.test-d.ts) cover required insert fields, defaults, nullability, conflict targets, `returning()` projections, JSON path updates, and staged writes. [Workers tests](test/integration/orm-surface.test.ts) verify returned rows, preview SQL and ordered bindings, and batch rollback on D1 and Durable Object SQLite. [README examples](README.md#writes-upserts--atomic-batches) show both execution and inspection. |
+| 3. Verify agent outcomes | Done | Three independent implementations passed all five assignments on both Workers backends after the migration fix. The rerun exercised a read-only runtime preview plus the actual shared-default upgrade. See the [evaluation results](#december-11-agent-evaluation). |
+| 4. Gate dependent batch inserts | Done | `insert(values, { ifPreviousUpdateMatched: true })` skips the insert when the preceding update affects zero rows. [Paired Workers tests](test/integration/orm-surface.test.ts) verify tenant scoping, bulk inserts, and rollback after an insert constraint failure. |
 
 ### Evidence from the format review
 
@@ -49,9 +50,9 @@ The compile-time tests confirm the object input catches a misspelled `notNull` k
 
 Workers verification used D1 and Durable Object SQLite through the public initializers. A separate in-memory SQLite comparison ran both formats through all three versions and compared the final rows, DDL, and index. The rename ran in its own version because the existing engine can reject a combined rename and rebuild when it cannot verify the recorded definition.
 
-### TypeScript schema and proposed inspection output
+### TypeScript schema and inspection output
 
-`KuniiSchemaDefinition` describes the assembled schema. The keys are the physical table and column names, and the properties describe SQLite storage, constraints, and defaults explicitly. The inspection command and query preview examples describe future work.
+`KuniiSchemaDefinition` describes the assembled schema. The keys are the physical table and column names, and the properties describe SQLite storage, constraints, and defaults explicitly. Queries expose their compiled statements through `toSQL()`. A schema inspection command remains planned.
 
 ```ts
 import type { KuniiSchemaDefinition } from '@kuratchi/kunii';
@@ -89,7 +90,7 @@ export const schema = {
 
 Default values belong to the column. `enum` lists the permitted values, `notNull` requires a value, and `default: 'open'` supplies the value when an insert omits `status`. Defaults also work on columns without an enum. Use a plain literal for a stored value and `default: { sql: 'CURRENT_TIMESTAMP' }` for a SQLite expression on a timestamp column. Normalize both forms into the existing tagged `SqlDefault` internally. An enum default outside the allowed values should fail schema validation with the column path.
 
-The query keeps the current fluent shape. The new typed path should infer that a successful result contains only `id`, `title`, and `status`, with `status` typed as `'open' | 'done'`.
+The query result contains `id`, `title`, and `status`, with `status` typed as `'open' | 'done'`.
 
 ```ts
 const query = kunii(env.DB, schema).todos
@@ -108,12 +109,12 @@ const result = await query.many();
 }
 ```
 
-| What to inspect | Where it should appear |
+| What to inspect | Where to find it |
 | --- | --- |
-| Table names, allowed filter values, and projected result types | Editor completion and hover at the query site. `tsc --noEmit` gives agents the same compile-time checks from the terminal. If the slice chooses codegen, write declarations to `src/db/schema.generated.d.ts`. |
+| Table names, allowed filter values, and projected result types | Editor completion and hover at the query site. `tsc --noEmit` gives agents the same compile-time checks from the terminal. Apps using codegen can write declarations to `src/db/schema.generated.d.ts`. |
 | Effective schema, initial DDL, and validation diagnostics | Today, call `validateSchema(schema)` for the normalized schema or a path such as `tables.todos.columns.userId.references` and the missing target. `buildInitialSql` from `@kuratchi/kunii/migrations` accepts the effective schema. A proposed `kunii schema inspect src/db/schema.ts --json` command would expose all three in one place. |
-| Compiled query and ordered bindings | A development inspection method on the same query, for example `query.toSQL()`. Use the execution compiler and avoid running the query. For eager loading, identify any follow-up statement whose bindings depend on rows returned by the first statement. |
-| Upgrade from an existing database | A separate read-only migration preview if added. Show the starting and target versions, statements in execution order, and any blocker. An initial DDL export describes a fresh database. A migration preview must read the target database or a fixture representing its current state. |
+| Compiled query and ordered bindings | `query.toSQL()` previews a SELECT, `query.toSQL({ update: values })` previews a write, and `db.previewBatch(stage)` previews the staged statements in order. Eager-loading previews report root include aliases in `deferredIncludes` when related queries depend on the first result. |
+| Upgrade from an existing database | `runtime.previewMigration(env, 'DB')` or `previewDurableObjectMigrations(ctx.storage, schema)`. The live planner returns the starting and target versions, affected tables, ordered application statements, warnings, and blockers without writing application data or migration history. |
 
 Example output from `query.toSQL()` for the query above.
 
@@ -138,6 +139,32 @@ Use a small Workers app with `users` and `todos`. Give each run the same startin
 
 Evaluate the resulting schema and query behavior. The release bar is zero silent schema or data regressions in these fixtures, useful diagnostics for invalid edits, and a clear path to reuse or customize a column without touching unrelated tables. Record when a task needs raw SQL and identify the missing Kunii operation.
 
+### December 11 agent evaluation
+
+Three agents independently implemented all five assignments against the same Workers app schema using the built Kunii package and its public docs and declarations. They reported friction before seeing the checks. The harness used local workerd with D1 and Durable Object SQLite. It passed 24 of 30 runtime checks and all six exact TypeScript projection assertions. The results describe task correctness and where agents considered switching tools while using Kunii.
+
+| Task | Result across both backends |
+| --- | --- |
+| Tenant filter, sort, and projected owner | 6/6. The included owner contained only the display name. No matching keys appeared in the returned payload. |
+| Composite upsert with `RETURNING` | 6/6. The conflict changed only title and status. The other tenant's row, original owner, and creation time survived. |
+| JSON patch and batch | 6/6. The boolean and unrelated JSON fields survived, and a duplicate activity ID rolled the patch back. A separate zero-match probe found that the activity insert still committed when the tenant filter matched no row in all six runs. Staged callbacks have no affected-row result to branch on. |
+| Add enum and rename a populated column | 6/6. The runtime rollout preserved titles and indexes, defaulted existing rows to open, and rejected an invalid value. |
+| Compose tables and change a shared default | 0/6 for the full upgrade. V4 applied the local `NOT NULL` only to `activity.source`. All three previews found both affected tables by comparing normalized schemas. They got two warnings and no executable plan from the static diff. V5 rejected the live definition on both backends and left the V4 schema and history in place. |
+
+All three agents used Kunii for the application code. Two said they would consider handwritten SQLite if they needed an exact offline migration file. No agent switched to Drizzle. The first concrete reason to reach for SQL was the migration inspection gap.
+
+The shared-default blocker came from V4 creating `activity.source` as `TEXT DEFAULT 'app' NOT NULL` and the verifier comparing it with `TEXT NOT NULL DEFAULT 'app'`. The first static rename diff also rendered add then drop. Executing that SQL in disposable SQLite lost the original title.
+
+#### Rerun after the migration fixes
+
+The same three submissions passed all 30 Workers checks and six projection type assertions. The harness used the new live preview before V5 on each backend. It reported both rebuilds in execution order while V4 was still recorded. V5 preserved existing values, applied the new default, and kept the local constraint. [Paired migration regression tests](test/integration/migration-parity.test.ts) also cover previously deployed constraint ordering, native rename SQL, and a blocked rebuild with incoming foreign keys.
+
+The README now normalizes literals before offline DDL generation. The static diff leaves declared renames to the runtime planner. The preview uses the same planner as execution and leaves application tables and migration history untouched, even for fresh and legacy databases.
+
+#### Conditional batch follow-up
+
+The dependent insert can opt in with `ifPreviousUpdateMatched: true`. The batch stages a SQLite guard immediately after the update and executes both statements in one native D1 batch or Durable Object `transactionSync`. The paired test reproduces the wrong-tenant update after an unrelated successful write and verifies that only the unrelated write commits. It also confirms both bulk rows insert after a match and a later duplicate ID rolls back the JSON update and dependent rows.
+
 ### Progress log
 
 | Date | Status | Evidence and next action |
@@ -150,6 +177,11 @@ Evaluate the resulting schema and query behavior. The release bar is zero silent
 | 2026-12-10 | Schema rewrite complete | Removed the string authoring API and converted the fixtures. Both README schemas compile and create their tables in SQLite. Passed 230 unit tests, 226 Workers integration tests, type checks, and the build. The migration parity tests verify that an equivalent schema can reuse an applied version and that a later rename preserves data and indexes. |
 | 2026-12-10 | Known bugs rechecked | SQLite enforced the object-schema enum and validation rejected a missing foreign-key target. Property reordering stayed at the same version. Column declaration order remained significant. Eager loading still missed relations when a projection omitted its key or the foreign key used a custom name such as `ownerId`. Milestone 1 covers those cases. |
 | 2026-12-10 | Eager loading fixed | Declared foreign keys drive both directions. The tests cover custom referenced keys, nested projections, alias collisions, ambiguous references, and relation failures through `many()`, `first()`, and `one()`. Passed 232 unit tests, 232 D1 and Durable Object integration tests, type checks, and the build. |
+| 2026-12-10 | Typed query slice complete | Literal schemas and codegen feed the same query types. The shared Workers test exposed and verified a fix for boolean filter bindings on Durable Object SQLite. Passed 232 unit tests, 234 D1 and Durable Object integration tests, type checks, and the build. |
+| 2026-12-11 | Typed writes and SQL previews complete | `toSQL()` and `previewBatch()` reuse the execution compiler without sending statements. Bulk writes apply omitted defaults. Batch writes return decoded JSON and roll back on a constraint failure on both backends. Passed 234 unit tests, 236 Workers integration tests, type checks, and the build. Next is the agent task evaluation. |
+| 2026-12-11 | Agent evaluation run | Three implementations passed 24 of 30 Workers checks and all projection type checks. The shared-default upgrade failed on both backends. The [evaluation results](#december-11-agent-evaluation) record the reproduction and the migration preview gap. |
+| 2026-12-11 | Migration fixes and agent rerun complete | All 30 agent checks passed on D1 and Durable Object SQLite. The shared-default upgrade preserves data on both backends, and the live preview returns rebuilds, renames, and blockers without writes. The [rerun results](#rerun-after-the-migration-fixes) record the open conditional-batch question. |
+| 2026-12-11 | Conditional batches complete | Both Workers backends skipped the dependent insert on a zero-match update and rolled back the update when the insert failed. Passed 237 unit tests, 241 Workers integration tests, type checks, and the build. |
 
 Update this log when a milestone starts, completes, or becomes blocked. Mark a milestone **Done** only after its exit criteria pass and the row links to the commit, tests, or evaluation results. On a blocked row, name the blocker and the next check. Keep the status at the top pointed at the active milestone.
 

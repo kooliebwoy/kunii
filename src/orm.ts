@@ -7,12 +7,14 @@
 import type {
   Primitive, Where, OrderBy, SqlExecutor, SqlCondition,
   FullDbClient, IncludeSpec, IncludeConfig, QueryResult, SelectSpec, Table,
-  BatchCallback, BatchResult, BatchTable, BatchTransaction, OrmClient,
-  OrmAdapterConfig,
+  BatchCallback, BatchInsertOptions, BatchResult, BatchTransaction, OrmClient,
+  OrmAdapterConfig, SelectPreview, SqlStatement, UpsertOptions, WritePreview,
 } from './types.js';
 import { ensureNormalizedSchema } from './schema.js';
 import { runDurableObjectMigrations } from './migrations/durable-object.js';
 import type { DatabaseSchema, KuniiSchema } from './schema.js';
+import type { SchemaQueryClient } from './query-types.js';
+import { renderDefaultValue } from './migrations/generator.js';
 
 // â”€â”€ Helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
@@ -117,7 +119,7 @@ function isComplexJsonValue(v: any): boolean {
 }
 function jsonWriteValueSql(v: any): { sql: string; param: any } {
   if (v === undefined || v === null) return { sql: '?', param: v };
-  if (isComplexJsonValue(v)) return { sql: 'json(?)', param: JSON.stringify(v) };
+  if (typeof v === 'boolean' || isComplexJsonValue(v)) return { sql: 'json(?)', param: JSON.stringify(v) };
   return { sql: '?', param: v };
 }
 
@@ -503,7 +505,7 @@ function compileUpdateSet(
       continue;
     }
     // Whole-column write: stringify if it's a JSON column with a complex value.
-    if (jsonCols?.has(key) && isComplexJsonValue(value)) {
+    if (jsonCols?.has(key) && (typeof value === 'boolean' || isComplexJsonValue(value))) {
       plain.push({ col: key, valueSql: '?', param: JSON.stringify(value) });
       continue;
     }
@@ -514,14 +516,17 @@ function compileUpdateSet(
   const params: any[] = [];
 
   for (const p of plain) {
+    if (jsonPaths.has(p.col)) continue;
     setParts.push(`${p.col} = ${p.valueSql}`);
     params.push(p.param);
   }
   for (const [col, list] of jsonPaths) {
     const args = list
-      .map((e) => `'${e.path}', ${e.valueSql}`)
+      .map((e) => `'${e.path.replace(/'/g, "''")}', ${e.valueSql}`)
       .join(', ');
-    setParts.push(`${col} = json_set(${col}, ${args})`);
+    const replacement = plain.find(value => value.col === col);
+    setParts.push(`${col} = json_set(${replacement ? '?' : col}, ${args})`);
+    if (replacement) params.push(replacement.param);
     for (const e of list) params.push(e.param);
   }
 
@@ -571,6 +576,8 @@ function compileWhereGroupsWithRaw(
 
 // â”€â”€ Query Builder â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
+type WritePlan = SqlStatement | { error: string } | undefined;
+
 class QueryBuilder<Row = any> {
   private whereGroups: Where[] = [];
   private rawWhereGroups: { sql: string; params: any[] }[][] = [];
@@ -586,11 +593,7 @@ class QueryBuilder<Row = any> {
 
   constructor(
     private readonly tableName: string,
-    /**
-     * Not `readonly` — `batch()` swaps this for a recording executor so
-     * write terminals stage statements instead of running them.
-     */
-    public execute: SqlExecutor,
+    private readonly execute: SqlExecutor,
     private readonly fullClient?: FullDbClient,
     private readonly _jsonCols?: Set<string>,
     private readonly _allColumns?: Set<string>,
@@ -598,6 +601,7 @@ class QueryBuilder<Row = any> {
     private readonly _relationsByTable?: Map<string, Map<string, Relation>>,
     private readonly _jsonColsByTable?: Map<string, Set<string>>,
     private readonly includeMetadata?: IncludeMetadata,
+    private readonly columnDefaults?: Map<string, string>,
   ) {}
 
   /** Build the WHERE compile context for this builder. */
@@ -611,8 +615,8 @@ class QueryBuilder<Row = any> {
     };
   }
 
-  returning(cols?: string[]): this {
-    this._returningCols = cols && cols.length > 0 ? cols : true;
+  returning(cols?: readonly string[]): this {
+    this._returningCols = cols?.length ? [...cols] : true;
     return this;
   }
 
@@ -795,256 +799,143 @@ class QueryBuilder<Row = any> {
     return this.runScalarAggregate('MAX', column);
   }
 
-  /**
-   * Updates rows matching the chain's where clause.
-   *
-   * Cardinality is derived from the chain — narrow the where (typically by
-   * primary key) or chain `.limit(1)` to affect a single row. A where is
-   * required to prevent accidental table-wide updates.
-   */
   async update(values: Record<string, any>): Promise<QueryResult<any>> {
-    const cleanValues = values ? omitUndefinedFields(values) as Record<string, any> : values;
-    if (!cleanValues || Object.keys(cleanValues).length === 0) {
-      return { success: false, error: 'No update values provided' } as any;
-    }
-    const w = compileWhereGroupsWithRaw(
-      this.whereGroups,
-      this.rawWhereGroups,
-      this._ctx
-    );
-    if (!w.sql) {
-      return { success: false, error: 'update() requires a where clause' } as any;
-    }
-    const setBuild = compileUpdateSet(cleanValues, this._jsonCols);
-    const ret = this.compileReturning();
-    const sql = [
-      `UPDATE ${this.tableName} SET ${setBuild.sql}`,
-      w.sql,
-      ret,
-      this.compileWriteTail(),
-    ].filter(Boolean).join(' ');
-    const result = await this.execute(sql, [...setBuild.params, ...w.params]);
-    return this.applyReturningResult(result);
+    return this.executeWrite(this.compileUpdate(values));
   }
 
-  /**
-   * Deletes rows matching the chain's where clause.
-   *
-   * Cardinality is derived from the chain. A where is required to prevent
-   * accidental table-wide deletes.
-   */
+  private compileUpdate(values: Record<string, any>): WritePlan {
+    const cleanValues = values ? omitUndefinedFields(values) : {};
+    if (!Object.keys(cleanValues).length) return { error: 'No update values provided' };
+    const where = compileWhereGroupsWithRaw(this.whereGroups, this.rawWhereGroups, this._ctx);
+    if (!where.sql) return { error: 'update() requires a where clause' };
+
+    const set = compileUpdateSet(cleanValues, this._jsonCols);
+    const sql = [
+      'UPDATE ' + this.tableName + ' SET ' + set.sql,
+      where.sql, this.compileReturning(), this.compileWriteTail(),
+    ].filter(Boolean).join(' ');
+    return { sql, params: [...set.params, ...where.params] };
+  }
+
   async delete(): Promise<QueryResult<any>> {
-    const w = compileWhereGroupsWithRaw(
-      this.whereGroups,
-      this.rawWhereGroups,
-      this._ctx
-    );
-    if (!w.sql) {
-      return { success: false, error: 'Delete requires a where clause for safety' } as any;
-    }
-    const ret = this.compileReturning();
-    const sql = [`DELETE FROM ${this.tableName}`, w.sql, ret, this.compileWriteTail()]
-      .filter(Boolean)
-      .join(' ');
-    const result = await this.execute(sql, w.params);
-    return this.applyReturningResult(result);
+    return this.executeWrite(this.compileDelete());
   }
 
-  /**
-   * Post-process a write result when `returning()` was used.
-   *
-   * D1 / SqlStorage both surface the RETURNING rows in the same `data` /
-   * `results` field as a SELECT. We just parse JSON columns on them so
-   * the shape matches what the user gets from reads. Without RETURNING,
-   * pass through unchanged so callers still see the raw meta.
-   */
-  private applyReturningResult(result: any): QueryResult<any> {
-    if (!this._returningCols || !result || result.success === false) return result;
-    const rows = (result.data ?? result.results ?? []) as any[];
-    return { ...result, data: this.parseReturnedRows(rows) };
+  private compileDelete(): WritePlan {
+    const where = compileWhereGroupsWithRaw(this.whereGroups, this.rawWhereGroups, this._ctx);
+    if (!where.sql) return { error: 'Delete requires a where clause for safety' };
+    const sql = ['DELETE FROM ' + this.tableName, where.sql, this.compileReturning(), this.compileWriteTail()]
+      .filter(Boolean).join(' ');
+    return { sql, params: where.params };
   }
 
-  /**
-   * Inserts one row or many rows. Naturally terminal — chain state is
-   * ignored. Validates against the schema (drops unknown fields with a
-   * warning) and stringifies whole-object values for JSON columns.
-   */
-  async insert(values: Partial<Row> | Partial<Row>[]): Promise<QueryResult<any>> {
-    const rows = Array.isArray(values) ? values : [values];
-    if (rows.length === 0) return { success: true };
-
-    let validatedRows: Partial<Row>[] = rows;
-
-    if (this._allColumns) {
-      const skippedFields = new Set<string>();
-      validatedRows = rows.map((row) => {
-        const out: Partial<Row> = {};
-        for (const [key, value] of Object.entries(row as any)) {
-          if (value === undefined) continue;
-          if (this._allColumns!.has(key)) {
-            (out as any)[key] = value;
-          } else {
-            skippedFields.add(key);
-          }
-        }
-        return out;
-      });
-
-      if (skippedFields.size > 0) {
-        console.warn(
-          `[kunii] Skipping fields not in schema for table '${this.tableName}': ${Array.from(skippedFields).join(', ')}`
-        );
-      }
-    } else {
-      validatedRows = rows.map((row) => omitUndefinedFields(row as any) as Partial<Row>);
-    }
-
-    // Union keys across all rows so heterogeneous bulk inserts (e.g. row A
-    // omits `deleted_at`, row B sets it) don't silently drop columns from
-    // the column list. Missing values become NULL.
-    const colSet = new Set<string>();
-    for (const r of validatedRows) {
-      for (const k of Object.keys(r as any)) colSet.add(k);
-    }
-    const cols = Array.from(colSet);
-    if (cols.length === 0) {
-      if (rows.length === 1 && Object.keys(rows[0] as any).length === 0) {
-        const ret = this.compileReturning();
-        const result = await this.execute(
-          [`INSERT INTO ${this.tableName} DEFAULT VALUES`, ret].filter(Boolean).join(' ')
-        );
-        return this.applyReturningResult(result);
-      }
-      return { success: false, error: 'No valid columns to insert' };
-    }
-
-    // Auto-stringify whole-object writes to JSON columns.
-    const params = validatedRows.flatMap((r) =>
-      cols.map((c) => {
-        const v = c in (r as any) ? (r as any)[c] : null;
-        if (v != null && this._jsonCols?.has(c) && isComplexJsonValue(v)) return JSON.stringify(v);
-        return v;
-      })
-    );
-    const placeholders = `(${cols.map(() => '?').join(', ')})`;
-    const allPlaceholders = validatedRows.map(() => placeholders).join(', ');
-    const ret = this.compileReturning();
-    const baseSql = [
-      `INSERT INTO ${this.tableName} (${cols.join(', ')}) VALUES ${allPlaceholders}`,
-      ret,
-    ].filter(Boolean).join(' ');
-    const result = await this.execute(baseSql, params);
-    return this.applyReturningResult(result);
+  private async executeWrite(plan: WritePlan): Promise<QueryResult<any>> {
+    if (!plan) return { success: true };
+    if ('error' in plan) return { success: false, error: plan.error };
+    const decode = this.returningDecoder();
+    const result = await this.execute(plan.sql, plan.params);
+    return decode ? decode(result) : result;
   }
 
-  /**
-   * Insert-or-update. Compiles to SQLite's
-   *   INSERT INTO t (cols) VALUES (...) ON CONFLICT(target) DO UPDATE SET ...
-   * Single round-trip on D1; idempotent semantics on both backends.
-   */
-  async upsert(opts: any): Promise<QueryResult<any>> {
-    if (!opts || !opts.values) {
-      return { success: false, error: 'upsert() requires { values, onConflict, update }' } as any;
+  returningDecoder(): ((result: QueryResult<any>) => QueryResult<any>) | undefined {
+    if (!this._returningCols) return undefined;
+    return result => {
+      if (!result || result.success === false) return result;
+      const rows = this.parseReturnedRows(result.data ?? result.results ?? []);
+      return { ...result, data: rows, results: rows };
+    };
+  }
+
+  async insert(values: Partial<Row> | readonly Partial<Row>[]): Promise<QueryResult<any>> {
+    return this.executeWrite(this.compileInsert(values));
+  }
+
+  private compileInsert(values: Partial<Row> | readonly Partial<Row>[], ifPreviousUpdateMatched = false): WritePlan {
+    const input = this.prepareInsertRows(values);
+    if (!input.rows.length) return undefined;
+    const returning = this.compileReturning();
+    if (!input.columns.length && input.omitted && input.rows.length === 1 && !ifPreviousUpdateMatched) {
+      return { sql: ['INSERT INTO ' + this.tableName + ' DEFAULT VALUES', returning].filter(Boolean).join(' '), params: [] };
     }
-
-    const rows = Array.isArray(opts.values) ? opts.values : [opts.values];
-    if (rows.length === 0) return { success: true };
-
-    // Schema-validate inserted columns the same way insert() does.
-    let validatedRows: any[] = rows;
-    if (this._allColumns) {
-      const skippedFields = new Set<string>();
-      validatedRows = rows.map((row: any) => {
-        const out: any = {};
-        for (const [key, value] of Object.entries(row)) {
-          if (value === undefined) continue;
-          if (this._allColumns!.has(key)) {
-            out[key] = value;
-          } else {
-            skippedFields.add(key);
-          }
-        }
-        return out;
-      });
-      if (skippedFields.size > 0) {
-        console.warn(
-          `[kunii] Skipping fields not in schema for table '${this.tableName}': ${Array.from(skippedFields).join(', ')}`
-        );
-      }
-    } else {
-      validatedRows = rows.map((row: any) => omitUndefinedFields(row));
+    if (!input.columns.length && input.omitted) {
+      const firstColumn = this._allColumns?.values().next().value;
+      if (firstColumn) input.columns.push(firstColumn);
+      else if (ifPreviousUpdateMatched) return { error: 'A conditional insert with all values omitted requires a declared table schema' };
     }
+    if (!input.columns.length) return { error: 'No valid columns to insert' };
+    const statement = this.compileValues(input.columns, input.rows, ifPreviousUpdateMatched);
+    return { sql: [statement.sql, returning].filter(Boolean).join(' '), params: statement.params };
+  }
 
-    // Union keys across all rows (heterogeneous bulk safe).
-    const colSet = new Set<string>();
-    for (const r of validatedRows) for (const k of Object.keys(r)) colSet.add(k);
-    const cols = Array.from(colSet);
-    if (cols.length === 0) {
-      return { success: false, error: 'No valid columns to upsert' };
+  private prepareInsertRows(values: Partial<Row> | readonly Partial<Row>[]) {
+    const skipped = new Set<string>();
+    let omitted = true;
+    const input = Array.isArray(values) ? values : [values];
+    const rows: Record<string, any>[] = input.map(row => Object.fromEntries(Object.entries(row ?? {}).filter(([column, value]) => {
+      if (value === undefined) return false;
+      omitted = false;
+      if (!this._allColumns || this._allColumns.has(column)) return true;
+      skipped.add(column);
+      return false;
+    })));
+    if (skipped.size) {
+      console.warn("[kunii] Skipping fields not in schema for table '" + this.tableName + "': " + [...skipped].join(', '));
     }
+    return { rows, columns: [...new Set(rows.flatMap(Object.keys))], omitted };
+  }
 
-    // Build the VALUES clause with JSON stringification for json columns.
-    const insertParams = validatedRows.flatMap((r: any) =>
-      cols.map((c) => {
-        const v = c in r ? r[c] : null;
-        if (v != null && this._jsonCols?.has(c) && isComplexJsonValue(v)) return JSON.stringify(v);
-        return v;
-      })
-    );
-    const placeholders = `(${cols.map(() => '?').join(', ')})`;
-    const allPlaceholders = validatedRows.map(() => placeholders).join(', ');
-
-    // Conflict target: column name(s).
-    const targetCols = Array.isArray(opts.onConflict)
-      ? opts.onConflict
-      : [opts.onConflict];
-    if (!targetCols.length) {
-      return { success: false, error: 'upsert() requires onConflict: column name(s)' };
-    }
-    const target = targetCols.join(', ');
-
-    // Conflict resolution clause.
-    let conflictSql: string;
-    const updateParams: any[] = [];
-
-    if (opts.update === 'ignore') {
-      conflictSql = `ON CONFLICT(${target}) DO NOTHING`;
-    } else if (opts.update === 'all') {
-      // SET every inserted column (excluding the conflict target columns,
-      // which are by definition the same row identity) from `excluded`.
-      const targetSet = new Set(targetCols);
-      const setCols = cols.filter((c) => !targetSet.has(c));
-      if (setCols.length === 0) {
-        // No non-target columns to update — fall back to DO NOTHING.
-        conflictSql = `ON CONFLICT(${target}) DO NOTHING`;
+  private compileValues(columns: string[], rows: Record<string, any>[], ifPreviousUpdateMatched = false): SqlStatement {
+    const params: unknown[] = [];
+    const tuples = rows.map(row => '(' + columns.map(column => {
+      if (!Object.hasOwn(row, column)) {
+        const defaultValue = this.columnDefaults?.get(column);
+        if (defaultValue !== undefined) return defaultValue;
+        params.push(null);
       } else {
-        const setSql = setCols.map((c) => `${c} = excluded.${c}`).join(', ');
-        conflictSql = `ON CONFLICT(${target}) DO UPDATE SET ${setSql}`;
+        const value = row[column];
+        const encode = this._jsonCols?.has(column) && (typeof value === 'boolean' || isComplexJsonValue(value));
+        params.push(encode ? JSON.stringify(value) : value);
       }
-    } else if (opts.update && typeof opts.update === 'object') {
-      // Explicit set values — reuse compileUpdateSet for JSON-path support.
-      const setBuild = compileUpdateSet(omitUndefinedFields(opts.update), this._jsonCols);
-      if (!setBuild.sql) {
-        conflictSql = `ON CONFLICT(${target}) DO NOTHING`;
-      } else {
-        conflictSql = `ON CONFLICT(${target}) DO UPDATE SET ${setBuild.sql}`;
-        updateParams.push(...setBuild.params);
-      }
-    } else {
-      return {
-        success: false,
-        error: "upsert() update must be 'all', 'ignore', or an object",
-      };
-    }
+      return '?';
+    }).join(', ') + ')');
+    const values = 'VALUES ' + tuples.join(', ');
+    // SQLite exposes the preceding statement's row count on the same connection.
+    const source = ifPreviousUpdateMatched ? `SELECT * FROM (${values}) WHERE changes() > 0` : values;
+    return { sql: `INSERT INTO ${this.tableName} (${columns.join(', ')}) ${source}`, params };
+  }
 
-    const ret = this.compileReturning();
-    const sql = [
-      `INSERT INTO ${this.tableName} (${cols.join(', ')}) VALUES ${allPlaceholders}`,
-      conflictSql,
-      ret,
-    ].filter(Boolean).join(' ');
-    const result = await this.execute(sql, [...insertParams, ...updateParams]);
-    return this.applyReturningResult(result);
+  async upsert(options: UpsertOptions<Row>): Promise<QueryResult<any>> {
+    return this.executeWrite(this.compileUpsert(options));
+  }
+
+  private compileUpsert(options: UpsertOptions<Row>): WritePlan {
+    if (!options?.values) return { error: 'upsert() requires { values, onConflict, update }' };
+    const input = this.prepareInsertRows(options.values);
+    if (!input.rows.length) return undefined;
+    const target = typeof options.onConflict === 'string' ? [options.onConflict] : options.onConflict;
+    if (!target?.length || target.some(column => !column)) {
+      return { error: 'upsert() requires onConflict: column name(s)' };
+    }
+    if (!input.columns.length && input.omitted && target.every(column => this._allColumns?.has(column))) {
+      input.columns.push(...target);
+    }
+    if (!input.columns.length) return { error: 'No valid columns to upsert' };
+    const statement = this.compileValues(input.columns, input.rows);
+
+    let set: { sql: string; params: unknown[] } = { sql: '', params: [] };
+    if (options.update === 'all') {
+      set.sql = input.columns.filter(column => !target.includes(column))
+        .map(column => column + ' = excluded.' + column).join(', ');
+    } else if (options.update && typeof options.update === 'object') {
+      set = compileUpdateSet(omitUndefinedFields(options.update), this._jsonCols);
+    } else if (options.update !== 'ignore') {
+      return { error: "upsert() update must be 'all', 'ignore', or an object" };
+    }
+    const conflict = 'ON CONFLICT(' + target.join(', ') + ') ' + (set.sql ? 'DO UPDATE SET ' + set.sql : 'DO NOTHING');
+    return {
+      sql: [statement.sql, conflict, this.compileReturning()].filter(Boolean).join(' '),
+      params: [...statement.params, ...set.params],
+    };
   }
 
   async exists(): Promise<boolean> {
@@ -1092,7 +983,28 @@ class QueryBuilder<Row = any> {
     }
   }
 
-  private async selectMany(sel: string): Promise<QueryResult<Row[]>> {
+  toSQL(): SelectPreview;
+  toSQL(write: WritePreview<Row>): SqlStatement | undefined;
+  toSQL(write?: WritePreview<Row>): SelectPreview | undefined {
+    if (write) return this.compileWriteStatement(write);
+    const includes = this.includeSpec ? this.planIncludes(this.includeSpec, this.selectCols) : [];
+    if (!includes.length) return this.compileRead(compileSelect(this.selectCols, this._jsonCols));
+    const projection = this.includeProjection(this.selectCols, includes);
+    return { ...this.compileRead(projection.sql), deferredIncludes: includes.map(include => include.as) };
+  }
+
+  compileWriteStatement(write: WritePreview<Row>, ifPreviousUpdateMatched = false): SqlStatement | undefined {
+    let plan: WritePlan;
+    if ('insert' in write) plan = this.compileInsert(write.insert, ifPreviousUpdateMatched);
+    else if ('upsert' in write) plan = this.compileUpsert(write.upsert);
+    else if ('update' in write) plan = this.compileUpdate(write.update);
+    else if (write.delete === true) plan = this.compileDelete();
+    else throw new Error('Specify an insert, upsert, update, or delete to preview.');
+    if (plan && 'error' in plan) throw new Error(plan.error);
+    return plan;
+  }
+
+  private compileRead(sel: string): SqlStatement {
     const w = compileWhereGroupsWithRaw(
       this.whereGroups,
       this.rawWhereGroups,
@@ -1107,7 +1019,12 @@ class QueryBuilder<Row = any> {
     const sql = [head, w.sql, gh.groupSql, gh.havingSql, order, limit, offset]
       .filter(Boolean)
       .join(' ');
-    const ret = await this.execute(sql, [...w.params, ...gh.params]);
+    return { sql, params: [...w.params, ...gh.params] };
+  }
+
+  private async selectMany(sel: string): Promise<QueryResult<Row[]>> {
+    const statement = this.compileRead(sel);
+    const ret = await this.execute(statement.sql, statement.params);
     if (!ret || ret.success === false) return ret as any;
     return { success: true, data: ret.data ?? ret.results ?? [] };
   }
@@ -1361,6 +1278,7 @@ export function createRuntimeOrm(
   fullClient?: FullDbClient
 ) {
   const schemaColumnsByTable = new Map<string, Set<string>>();
+  const defaultsByTable = new Map<string, Map<string, string>>();
   const jsonColsByTable = new Map<string, Set<string>>();
 
   // Relation registry built from schema's `references` declarations.
@@ -1381,10 +1299,13 @@ export function createRuntimeOrm(
       const columns = new Set(table.columns.map(col => col.name));
       schemaColumnsByTable.set(table.name, columns);
       const jsonCols = new Set<string>();
+      const defaults = new Map<string, string>();
       for (const col of table.columns) {
         if ((col as any).type === 'json') jsonCols.add(col.name);
+        if (col.default) defaults.set(col.name, renderDefaultValue(col.default));
       }
       if (jsonCols.size) jsonColsByTable.set(table.name, jsonCols);
+      if (defaults.size) defaultsByTable.set(table.name, defaults);
     }
 
     // Walk every column with a `references` declaration to build the
@@ -1438,7 +1359,8 @@ export function createRuntimeOrm(
       relations,
       relationsByTable,
       jsonColsByTable,
-      includeMetadata
+      includeMetadata,
+      defaultsByTable.get(tableName)
     ) as unknown as Table<Row>;
   }
 
@@ -1857,15 +1779,18 @@ export function assertSchemaInSync(
   };
 }
 
+function execSqlStorage(storage: any, sql: string, params: readonly unknown[] = []) {
+  // D1 binds booleans as SQLite integers. Apply the same mapping for SqlStorage.
+  const bindings = params.some(value => typeof value === 'boolean')
+    ? params.map(value => typeof value === 'boolean' ? Number(value) : value)
+    : params;
+  return storage.exec(sql, ...bindings);
+}
+
 function sqlStorageExecutor(storage: any): { execute: SqlExecutor } {
   const execute: SqlExecutor = async (sql: string, params?: any[]) => {
     try {
-      let cursor;
-      if (params?.length) {
-        cursor = storage.exec(sql, ...params);
-      } else {
-        cursor = storage.exec(sql);
-      }
+      const cursor = execSqlStorage(storage, sql, params);
       // .exec() returns a Cursor â€” .toArray() gives us rows
       const rows = cursor?.toArray?.() ?? [];
       return { success: true, data: rows, results: rows };
@@ -1899,64 +1824,61 @@ function resolveExecutor(binding: any): { execute: SqlExecutor; fullClient?: Ful
 // atomically:
 //
 //   - D1: collect into a single `db.batch([...])` call → one HTTP RTT
-//   - DO SqlStorage: replay synchronously inside `ctx.storage.transaction()`
-//   - Plain executor (no native batch): run sequentially (best-effort
-//     atomicity, useful for testing or custom adapters)
+//   - DO SqlStorage: replay synchronously inside `ctx.storage.transactionSync()`
+//   - Plain executor (no native batch): run sequentially without atomicity
 //
 // Read terminals are NOT supported inside the callback — run them
-// outside, before/after the batch. This matches Drizzle's batch semantics.
-type StagedStatement = { sql: string; params: any[] };
+// outside, before/after the batch.
+type StagedWrite = {
+  kind: 'insert' | 'upsert' | 'update' | 'delete';
+  statement: SqlStatement;
+  decode: ReturnType<QueryBuilder['returningDecoder']>;
+  ifPreviousUpdateMatched: boolean;
+};
+type BatchStage = { writes: StagedWrite[]; error?: string };
 
-/**
- * Build a recording proxy whose chain shape matches `Table<Row>` but
- * whose write terminals push staged statements onto the supplied queue
- * instead of executing immediately. Read terminals throw — they're not
- * meaningful before commit.
- */
+/** Compile the writes in callback order without executing them. */
 function makeBatchTransaction(
-  queue: StagedStatement[],
-  buildBuilder: (tableName: string) => any
+  stage: BatchStage,
+  buildBuilder: (tableName: string) => QueryBuilder
 ): BatchTransaction {
-  // Recording executor: capture (sql, params) onto the queue and return
-  // a generic success result so the caller can `await` without breaking.
-  const recordingExecute: SqlExecutor = async (sql, params) => {
-    queue.push({ sql, params: params ?? [] });
-    return { success: true, data: [], results: [] };
-  };
-
-  // Wrap a builder with a recording executor by reassigning the private
-  // `execute` field. We use a Proxy to keep this surgical and avoid
-  // patching read-method bodies that would also mutate state.
-  const wrapBuilder = (b: any) =>
+  const readTerminals = new Set(['many', 'first', 'one', 'exists', 'count', 'distinct', 'sum', 'avg', 'min', 'max']);
+  const wrapBuilder = (b: QueryBuilder) =>
     new Proxy(b, {
       get(target, prop: PropertyKey, receiver) {
-        const value = Reflect.get(target, prop, receiver);
-        const propName = String(prop);
-        if (
-          propName === 'many' ||
-          propName === 'first' ||
-          propName === 'one' ||
-          propName === 'exists' ||
-          propName === 'count' ||
-          propName === 'distinct'
-        ) {
+        if (typeof prop === 'string' && readTerminals.has(prop)) {
           return () => {
-            throw new Error(
-              `'${propName}' is not supported inside batch(). Run reads before or after the batch.`
-            );
+            const error = `'${prop}' is not supported inside batch(). Run reads before or after the batch.`;
+            stage.error ??= error;
+            throw new Error(error);
           };
         }
-        return value;
+        if (prop === 'insert' || prop === 'upsert' || prop === 'update' || prop === 'delete') {
+          return async (values: unknown, options?: BatchInsertOptions) => {
+            try {
+              const conditional = prop === 'insert' && options?.ifPreviousUpdateMatched === true;
+              const write = (prop === 'delete' ? { delete: true } : { [prop]: values }) as WritePreview;
+              const statement = target.compileWriteStatement(write, conditional);
+              if (!statement) return;
+              if (conditional && stage.writes.at(-1)?.kind !== 'update') {
+                throw new Error('A conditional insert must immediately follow an update in the same batch');
+              }
+              stage.writes.push({
+                kind: prop, statement, decode: target.returningDecoder(), ifPreviousUpdateMatched: conditional,
+              });
+            } catch (error) {
+              stage.error ??= error instanceof Error ? error.message : String(error);
+            }
+          };
+        }
+        return Reflect.get(target, prop, receiver);
       },
     });
 
   return new Proxy({} as BatchTransaction, {
     get(_t, prop: PropertyKey) {
       if (typeof prop !== 'string') return undefined;
-      const builder = buildBuilder(prop);
-      // Replace the executor on this builder instance only.
-      builder.execute = recordingExecute;
-      return wrapBuilder(builder);
+      return wrapBuilder(buildBuilder(prop));
     },
   });
 }
@@ -1966,9 +1888,8 @@ function makeBatchTransaction(
  * binding. Picks the best available transport per backend.
  */
 async function commitBatch(
-  queue: StagedStatement[],
+  queue: StagedWrite[],
   binding: any,
-  fullClient: FullDbClient | undefined,
   execute: SqlExecutor
 ): Promise<BatchResult> {
   if (queue.length === 0) {
@@ -1978,44 +1899,42 @@ async function commitBatch(
   // D1 path: native db.batch([...]) — single HTTP round-trip, atomic.
   if (typeof binding?.batch === 'function' && typeof binding?.prepare === 'function') {
     try {
-      const stmts = queue.map((s) => {
-        let stmt = binding.prepare(s.sql);
-        if (s.params.length) stmt = stmt.bind(...s.params);
+      const stmts = queue.map(({ statement }) => {
+        let stmt = binding.prepare(statement.sql);
+        if (statement.params.length) stmt = stmt.bind(...statement.params);
         return stmt;
       });
       const raw = await binding.batch(stmts);
-      const results: QueryResult<any>[] = (raw as any[]).map((r) => ({
-        success: r.success ?? true,
-        data: r.results ?? [],
-        results: r.results ?? [],
-        meta: r.meta,
-      }));
+      const results: QueryResult<any>[] = (raw as any[]).map((r, index) => {
+        const result = { success: r.success ?? true, data: r.results ?? [], results: r.results ?? [], meta: r.meta };
+        return queue[index].decode?.(result) ?? result;
+      });
       return { success: true, results };
     } catch (error: any) {
       return { success: false, results: [], error: String(error?.message ?? error) };
     }
   }
 
-  // DO SqlStorage path: ctx.storage.transaction wraps the synchronous
-  // exec calls so the writes commit atomically. We don't have direct
-  // access to ctx.storage here — only the SqlStorage object — but
-  // SqlStorage.transactionSync (or the implicit DO request transaction)
-  // gives us atomicity in practice.
-  if (isSqlStorage(binding)) {
+  const durableStorage = isSqlStorage(binding);
+  const hasTransaction = durableStorage && typeof binding.transactionSync === 'function';
+  if (!hasTransaction && queue.some(write => write.ifPreviousUpdateMatched)) {
+    return { success: false, results: [], error: 'Conditional inserts require D1 batch() or Durable Object transactionSync()' };
+  }
+
+  if (durableStorage) {
     try {
       const results: QueryResult<any>[] = [];
       // SqlStorage exposes `transactionSync(callback)` for synchronous
       // atomic blocks. Fall back to plain sequential exec if unavailable.
       const runAll = () => {
-        for (const s of queue) {
-          const cursor = s.params.length
-            ? binding.exec(s.sql, ...s.params)
-            : binding.exec(s.sql);
+        for (const { statement, decode } of queue) {
+          const cursor = execSqlStorage(binding, statement.sql, statement.params);
           const rows = cursor?.toArray?.() ?? [];
-          results.push({ success: true, data: rows, results: rows });
+          const result = { success: true, data: rows, results: rows };
+          results.push(decode?.(result) ?? result);
         }
       };
-      if (typeof binding.transactionSync === 'function') {
+      if (hasTransaction) {
         binding.transactionSync(runAll);
       } else {
         runAll();
@@ -2029,9 +1948,9 @@ async function commitBatch(
   // Custom executor path: run sequentially. No atomicity guarantee, but
   // works for adapter configs and tests with a mock executor.
   const results: QueryResult<any>[] = [];
-  for (const s of queue) {
-    const r = await execute(s.sql, s.params);
-    results.push(r);
+  for (const { statement, decode } of queue) {
+    const r = await execute(statement.sql, statement.params);
+    results.push(decode?.(r) ?? r);
     if (!r || r.success === false) {
       return {
         success: false,
@@ -2059,6 +1978,8 @@ async function commitBatch(
  * stay opaque (you'd handle stringify/parse yourself), and dotted keys are
  * treated as literal column names.
  */
+export function kuniiORM<const S extends KuniiSchema>(binding: any, schema: S): SchemaQueryClient<S>;
+export function kuniiORM(binding: any, schema?: KuniiSchema): OrmClient;
 export function kuniiORM(
   binding: any | (() => any) | OrmAdapterConfig,
   schema?: KuniiSchema
@@ -2074,16 +1995,16 @@ export function kuniiORM(
   const buildBaseClient = (
     execute: SqlExecutor,
     fullClient?: FullDbClient
-  ): { tableProxy: Record<string, Table>; getBuilder: (name: string) => any } => {
+  ): { tableProxy: Record<string, Table>; getBuilder: (name: string) => QueryBuilder } => {
+    const batchRuntime = createRuntimeOrm(async () => {
+      throw new Error('Batch queries must be staged before execution');
+    }, normalizedSchema);
+    const getBuilder = (name: string) => batchRuntime.table(name) as QueryBuilder;
     if (normalizedSchema) {
       const tableProxy = createSchemaClient(execute, normalizedSchema, {
         client: fullClient,
       });
-      // For batch, we want raw QueryBuilder access (no read-side JSON
-      // parse wrapper, since we only do writes). Build a sibling
-      // runtime ORM with the same schema for that.
-      const runtime = createRuntimeOrm(execute, normalizedSchema, fullClient);
-      return { tableProxy, getBuilder: (name) => runtime.table(name) };
+      return { tableProxy, getBuilder };
     }
     const runtime = createRuntimeOrm(execute, undefined, fullClient);
     const tableProxy = new Proxy({} as Record<string, Table>, {
@@ -2092,38 +2013,40 @@ export function kuniiORM(
         return runtime.table(prop);
       },
     });
-    return { tableProxy, getBuilder: (name) => runtime.table(name) };
+    return { tableProxy, getBuilder };
   };
 
-  /**
-   * Wrap the table proxy with a top-level `batch` method, producing the
-   * full `OrmClient` shape. `batch` is intercepted via Proxy so it
-   * never collides with a real table named "batch".
-   */
+  /** Add batch execution and preview to the table proxy. */
   const wrapWithBatch = (
-    base: { tableProxy: Record<string, Table>; getBuilder: (name: string) => any },
+    base: ReturnType<typeof buildBaseClient>,
     bindingForCommit: any,
-    execute: SqlExecutor,
-    fullClient?: FullDbClient
+    execute: SqlExecutor
   ): OrmClient => {
-    const batch = async (callback: BatchCallback): Promise<BatchResult> => {
-      const queue: StagedStatement[] = [];
-      const tx = makeBatchTransaction(queue, base.getBuilder);
+    const stage = async (callback: BatchCallback): Promise<BatchStage> => {
+      const staged: BatchStage = { writes: [] };
+      const tx = makeBatchTransaction(staged, base.getBuilder);
       try {
         await callback(tx);
-      } catch (error: any) {
-        return {
-          success: false,
-          results: [],
-          error: `batch callback threw: ${String(error?.message ?? error)}`,
-        };
+      } catch (error) {
+        staged.error ??= `batch callback threw: ${error instanceof Error ? error.message : String(error)}`;
       }
-      return commitBatch(queue, bindingForCommit, fullClient, execute);
+      return staged;
+    };
+    const batch = async (callback: BatchCallback): Promise<BatchResult> => {
+      const staged = await stage(callback);
+      if (staged.error) return { success: false, results: [], error: staged.error };
+      return commitBatch(staged.writes, bindingForCommit, execute);
+    };
+    const previewBatch = async (callback: BatchCallback): Promise<SqlStatement[]> => {
+      const staged = await stage(callback);
+      if (staged.error) throw new Error(staged.error);
+      return staged.writes.map(write => write.statement);
     };
 
     return new Proxy({} as OrmClient, {
       get(_, prop: PropertyKey) {
         if (prop === 'batch') return batch;
+        if (prop === 'previewBatch') return previewBatch;
         if (typeof prop !== 'string') return undefined;
         return base.tableProxy[prop];
       },
@@ -2141,7 +2064,7 @@ export function kuniiORM(
           cachedBinding = resolved;
           const { execute, fullClient } = resolveExecutor(resolved);
           const base = buildBaseClient(execute, fullClient);
-          cachedClient = wrapWithBatch(base, resolved, execute, fullClient);
+          cachedClient = wrapWithBatch(base, resolved, execute);
         }
         return (cachedClient as any)[prop];
       },
@@ -2170,7 +2093,7 @@ export function kuniiORM(
   }
 
   const base = buildBaseClient(execute, fullClient);
-  return wrapWithBatch(base, bindingForCommit, execute, fullClient);
+  return wrapWithBatch(base, bindingForCommit, execute);
 }
 
 export const kunii = kuniiORM;

@@ -1,8 +1,8 @@
 /** Runtime migrations for D1 and SQLite. */
 import type { Column, DatabaseSchema, Index, KuniiSchema, Table } from '../schema.js';
 import { ensureNormalizedSchema } from '../schema.js';
-import { addedColumnDefinition, diffSchemas, q, sameIndexDefinition, renderColumnDef, renderCreateVirtualTableSql } from './generator.js';
-import { matchesTableDefinition, sameSql, sqlTokens, tableClauses } from './definitions.js';
+import { addedColumnDefinition, diffSchemas, q, sameIndexDefinition, renderCreateVirtualTableSql } from './generator.js';
+import { matchesColumnDefinition, matchesTableDefinition, sameSql, sqlTokens, tableClauses } from './definitions.js';
 import { runAsync, runSync, type MigrationSteps, type MigrationExecutor, type MigrationClient } from './execution.js';
 import { planColumnRenames } from './renames.js';
 import { planTableRebuilds } from './rebuilds.js';
@@ -28,6 +28,22 @@ export interface MigrateResult {
   warnings: string[];
   /** Whether this was the initial migration (no prior history) */
   isInitial: boolean;
+}
+
+export interface MigrationPreview {
+  /** Recorded schema version and requested schema version, if versioned. */
+  currentVersion: number | null;
+  targetVersion: number | null;
+  /** Tables the planner identifies as changed, pending, or blocked. */
+  affectedTables: string[];
+  /** Ordered application statements. Kunii's internal history writes are excluded. */
+  statements: string[];
+  warnings: string[];
+  blockers: string[];
+  /** Whether this plan would record a migration, including a version-only change. */
+  recordsMigration: boolean;
+  /** Whether the runner would leave the requested schema pending after applying the plan. */
+  unresolved: boolean;
 }
 
 const MIGRATIONS_TABLE = '_kuratchi_migrations';
@@ -117,9 +133,9 @@ function sameRequestedSchema(previous: string, requested: string): boolean {
   return sorted(previous) === sorted(requested);
 }
 
-function* getLatestMigration(execute: MigrationExecutor, schemaName: string): MigrationSteps<Migration | undefined> {
+function* getLatestMigration(execute: MigrationExecutor, schemaName: string, hasSnapshot = true): MigrationSteps<Migration | undefined> {
   const [latest] = yield* query<Migration>(execute,
-    `SELECT version, schema_hash, schema_json FROM ${MIGRATIONS_TABLE}
+    `SELECT version, schema_hash, ${hasSnapshot ? 'schema_json' : 'NULL AS schema_json'} FROM ${MIGRATIONS_TABLE}
      WHERE schema_name = ? ORDER BY version DESC LIMIT 1`, [schemaName]);
   return latest;
 }
@@ -175,7 +191,7 @@ function* readSchema(execute: MigrationExecutor, target: DatabaseSchema, previou
       const clause = clauses.find(candidate => candidate[0] === row.name.toUpperCase());
       const known = prior?.columns.find(column => column.name === row.name);
       const desired = table.columns.find(column => column.name.toLowerCase() === row.name.toLowerCase());
-      const verified = [known, desired].find(column => column && clause && sameSql(clause, sqlTokens(renderColumnDef(column))));
+      const verified = [known, desired].find(column => column && clause && matchesColumnDefinition(clause, column));
       return verified ? { ...verified, name: row.name } : inspectedColumn(row);
     });
     const indexes = new Map<string, Index>();
@@ -216,140 +232,188 @@ function isOlder(target: DatabaseSchema, previous?: DatabaseSchema): boolean {
   return target.version !== undefined && previous?.version !== undefined && target.version < previous.version;
 }
 
-/** Apply safe runtime changes. Pass the native D1 client for atomic execution. */
-function* migrationSteps(options: MigrateOptions): MigrationSteps<MigrateResult> {
-  const { execute, client } = options;
+function prepareMigration(options: MigrateOptions) {
   const target = ensureNormalizedSchema(options.schema);
   if (target.version !== undefined && (!Number.isSafeInteger(target.version) || target.version < 1)) {
     throw new Error('Schema version must be a positive integer');
   }
-  const schemaName = options.schemaName ?? target.name;
-  const hash = hashSchema(target);
-  const requested = JSON.stringify(target);
+  return { target, schemaName: options.schemaName ?? target.name, hash: hashSchema(target), requested: JSON.stringify(target) };
+}
+
+type PreparedMigration = ReturnType<typeof prepareMigration>;
+type PlannedMigration = { statements: string[]; warnings: string[]; unresolved?: boolean; snapshot?: Snapshot };
+
+function* planMigration(
+  { execute, client }: MigrateOptions,
+  { target, hash, requested }: PreparedMigration,
+  latest: Migration | undefined,
+  previous: Snapshot | undefined,
+  affectedTables: Set<string>,
+): MigrationSteps<PlannedMigration> {
+  if (isOlder(target, previous)) {
+    return { statements: [], warnings: [`Schema version ${target.version} is older than applied version ${previous?.version}; migration skipped.`] };
+  }
+  if (previous?.version !== undefined && target.version === undefined) {
+    throw new Error('A versioned database requires a versioned schema');
+  }
+  if (previous && previous.version === target.version && target.version !== undefined &&
+    (previous.requested !== undefined ? !sameRequestedSchema(previous.requested, requested) : latest?.schema_hash !== hash)) {
+    throw new Error(`Schema version ${target.version} is immutable; increment the version for schema changes`);
+  }
+  if (latest?.schema_hash === hash && previous?.format === 2 && !previous.unresolved &&
+    (target.version ?? -Infinity) <= (previous.version ?? -Infinity)) {
+    return { statements: [], warnings: [] };
+  }
+
+  const observed = yield* readSchema(execute, target, previous, client);
+  const renames = planColumnRenames(observed, target, affectedTables);
+  if (renames.statements.length && !(client?.batch && client.prepare && target.version !== undefined &&
+    (previous?.version === undefined || target.version > previous.version))) {
+    throw new Error('Column renames require a newer schema version and an atomic batch client');
+  }
+  const current = renames.schema;
+  const forward = client?.batch && client.prepare && previous?.version !== undefined &&
+    target.version !== undefined && (target.version > previous.version ||
+      (target.version === previous.version && previous.unresolved));
+  const rebuilds = forward ? yield* planTableRebuilds(execute, current, target, previous, affectedTables) : [];
+  const ownedBefore = previous?.ownedIndexes?.map(entry => {
+    const desired = target.tables.find(table => table.name === entry.table);
+    const live = observed.tables.find(table => table.name === entry.table);
+    return {
+      ...entry,
+      index: {
+        ...entry.index,
+        columns: entry.index.columns.map(name => {
+          const renamed = desired?.columns.find(column => column.renameFrom?.toLowerCase() === name.toLowerCase());
+          return renamed && live?.columns.some(column => column.name.toLowerCase() === name.toLowerCase()) ? renamed.name : name;
+        }),
+      },
+    };
+  });
+  const owns = (table: Table, index: Index) => ownedBefore?.some(entry =>
+    entry.table === table.name && entry.index.name === index.name && sameIndexDefinition(entry.index, index));
+  const canReplaceIndex = (table: Table, index: Index) =>
+    !!(client?.batch && client.prepare && previous?.version !== undefined &&
+      target.version !== undefined && target.version > previous.version && owns(table, index));
+  const plan = diffSchemas(current, target, { additiveOnly: true, canReplaceIndex, affectedTables });
+  plan.statements.unshift(...renames.statements, ...rebuilds);
+  if (renames.statements.length) {
+    plan.warnings.push('Physical column rename applied by this plan: application code using the old name must be updated.');
+  }
+  for (const name of observed.unverifiedTables) {
+    affectedTables.add(name);
+    plan.unresolved = true;
+    plan.warnings.push(`Live constraints for ${q(name)} could not be fully verified; migration remains pending.`);
+  }
+  if (!plan.statements.length && latest && !previous && latest.schema_hash !== hash) {
+    plan.unresolved = true;
+    plan.warnings.push('Existing column definitions could not be verified against legacy migration history.');
+  }
+  if (!plan.statements.length && plan.warnings.length) return plan;
+
+  const ownedIndexes: OwnedIndex[] = [];
+  for (const table of target.tables) {
+    const live = current.tables.find(existing => existing.name === table.name);
+    for (const index of table.indexes ?? []) {
+      const existing = live?.indexes?.find(candidate => candidate.name === index.name);
+      if (!existing || canReplaceIndex(table, existing)) ownedIndexes.push({ table: table.name, index });
+      else if (owns(table, existing)) ownedIndexes.push({ table: table.name, index: existing });
+    }
+  }
+  const snapshot: Snapshot = {
+    ...target,
+    version: target.version ?? previous?.version,
+    ownedIndexes,
+    format: 2,
+    requested,
+    unresolved: plan.unresolved,
+    tables: target.tables.map(table => {
+      const existing = current.tables.find(candidate => candidate.name === table.name);
+      if (!existing) return table;
+      return {
+        ...table,
+        columns: [
+          ...existing.columns,
+          ...table.columns.filter(column => !existing.columns.some(candidate => candidate.name === column.name)).map(addedColumnDefinition),
+        ],
+        indexes: [
+          ...(existing.indexes ?? []).map(index => {
+            const desired = table.indexes?.find(candidate => candidate.name === index.name);
+            return desired && canReplaceIndex(table, index) ? desired : index;
+          }),
+          ...(table.indexes ?? []).filter(index => !existing.indexes?.some(candidate => candidate.name === index.name)),
+        ],
+        checks: existing.checks,
+      };
+    }),
+    virtualTables: target.virtualTables?.map(table => current.virtualTables?.find(existing => existing.name === table.name) ?? table),
+  };
+  return { ...plan, snapshot };
+}
+
+/** Apply safe runtime changes. Pass the native D1 client for atomic execution. */
+function* migrationSteps(options: MigrateOptions): MigrationSteps<MigrateResult> {
+  const { execute, client } = options;
+  const prepared = prepareMigration(options);
+  const { target, schemaName, hash } = prepared;
   yield* ensureMigrationsTable(execute);
 
   for (let attempt = 0; ; attempt++) {
     const latest = yield* getLatestMigration(execute, schemaName);
     const previous = latest?.schema_json ? JSON.parse(latest.schema_json) as Snapshot : undefined;
+    const plan = yield* planMigration(options, prepared, latest, previous, new Set());
     const result: MigrateResult = {
-      applied: false, statementsRun: 0, tableCount: target.tables.length, warnings: [], isInitial: !latest,
+      applied: false, statementsRun: 0, tableCount: target.tables.length, warnings: plan.warnings, isInitial: !latest,
     };
-    if (isOlder(target, previous)) {
-      result.warnings.push(`Schema version ${target.version} is older than applied version ${previous?.version}; migration skipped.`);
-    } else if (previous?.version !== undefined && target.version === undefined) {
-      throw new Error('A versioned database requires a versioned schema');
-    } else if (previous && previous.version === target.version && target.version !== undefined &&
-      (previous.requested !== undefined ? !sameRequestedSchema(previous.requested, requested) : latest?.schema_hash !== hash)) {
-      throw new Error(`Schema version ${target.version} is immutable; increment the version for schema changes`);
-    } else if (latest?.schema_hash === hash && previous?.format === 2 && !previous.unresolved &&
-      (target.version ?? -Infinity) <= (previous.version ?? -Infinity)) {
-      return result;
+    for (const warning of plan.warnings) console.warn(`[kunii/${schemaName}] ${warning}`);
+    if (!plan.snapshot) return result;
+
+    const params = [schemaName, (latest?.version ?? 0) + 1, hash, plan.statements.length, JSON.stringify(plan.snapshot)];
+    if (client?.batch && client.prepare) {
+      try {
+        // The unique history version makes stale plans fail within the same transaction as their DDL.
+        const history = client.prepare(INSERT_HISTORY).bind(...params);
+        const statements = plan.statements.map(sql => client.prepare!(sql));
+        batchError(yield client.batch([history, ...statements]));
+      } catch (error) {
+        const winner = yield* getLatestMigration(execute, schemaName);
+        if (winner && winner.version !== latest?.version && attempt < 3) continue;
+        throw error;
+      }
     } else {
-      const observed = yield* readSchema(execute, target, previous, client);
-      const renames = planColumnRenames(observed, target);
-      if (renames.statements.length && !(client?.batch && client.prepare && target.version !== undefined &&
-        (previous?.version === undefined || target.version > previous.version))) {
-        throw new Error('Column renames require a newer schema version and an atomic batch client');
-      }
-      const current = renames.schema;
-      const forward = client?.batch && client.prepare && previous?.version !== undefined &&
-        target.version !== undefined && (target.version > previous.version ||
-          (target.version === previous.version && previous.unresolved));
-      const rebuilds = forward ? yield* planTableRebuilds(execute, current, target, previous) : [];
-      const ownedBefore = previous?.ownedIndexes?.map(entry => {
-        const desired = target.tables.find(table => table.name === entry.table);
-        const live = observed.tables.find(table => table.name === entry.table);
-        return {
-          ...entry,
-          index: {
-            ...entry.index,
-            columns: entry.index.columns.map(name => {
-              const renamed = desired?.columns.find(column => column.renameFrom?.toLowerCase() === name.toLowerCase());
-              return renamed && live?.columns.some(column => column.name.toLowerCase() === name.toLowerCase()) ? renamed.name : name;
-            }),
-          },
-        };
-      });
-      const owns = (table: Table, index: Index) => ownedBefore?.some(entry =>
-        entry.table === table.name && entry.index.name === index.name && sameIndexDefinition(entry.index, index));
-      const canReplaceIndex = (table: Table, index: Index) =>
-        !!(client?.batch && client.prepare && previous?.version !== undefined &&
-          target.version !== undefined && target.version > previous.version && owns(table, index));
-      const plan = diffSchemas(current, target, { additiveOnly: true, canReplaceIndex });
-      plan.statements.unshift(...renames.statements, ...rebuilds);
-      result.warnings = plan.warnings;
-      if (renames.statements.length) {
-        result.warnings.push('Physical column rename applied by this plan: application code using the old name must be updated.');
-      }
-      for (const name of observed.unverifiedTables) {
-        plan.unresolved = true;
-        result.warnings.push(`Live constraints for ${q(name)} could not be fully verified; migration remains pending.`);
-      }
-      if (!plan.statements.length && latest && !previous && latest.schema_hash !== hash) {
-        result.warnings.push('Existing column definitions could not be verified against legacy migration history.');
-      }
-      for (const warning of result.warnings) console.warn(`[kunii/${schemaName}] ${warning}`);
-      if (!plan.statements.length && result.warnings.length) return result;
-
-      const ownedIndexes: OwnedIndex[] = [];
-      for (const table of target.tables) {
-        const live = current.tables.find(existing => existing.name === table.name);
-        for (const index of table.indexes ?? []) {
-          const existing = live?.indexes?.find(candidate => candidate.name === index.name);
-          if (!existing || canReplaceIndex(table, existing)) ownedIndexes.push({ table: table.name, index });
-          else if (owns(table, existing)) ownedIndexes.push({ table: table.name, index: existing });
-        }
-      }
-      const snapshot: Snapshot = {
-        ...target,
-        version: target.version ?? previous?.version,
-        ownedIndexes,
-        format: 2,
-        requested,
-        unresolved: plan.unresolved,
-        tables: target.tables.map(table => {
-          const existing = current.tables.find(candidate => candidate.name === table.name);
-          if (!existing) return table;
-          return {
-            ...table,
-            columns: [
-              ...existing.columns,
-              ...table.columns.filter(column => !existing.columns.some(candidate => candidate.name === column.name)).map(addedColumnDefinition),
-            ],
-            indexes: [
-              ...(existing.indexes ?? []).map(index => {
-                const desired = table.indexes?.find(candidate => candidate.name === index.name);
-                return desired && canReplaceIndex(table, index) ? desired : index;
-              }),
-              ...(table.indexes ?? []).filter(index => !existing.indexes?.some(candidate => candidate.name === index.name)),
-            ],
-            checks: existing.checks,
-          };
-        }),
-        virtualTables: target.virtualTables?.map(table => current.virtualTables?.find(existing => existing.name === table.name) ?? table),
-      };
-      const params = [schemaName, (latest?.version ?? 0) + 1, hash, plan.statements.length, JSON.stringify(snapshot)];
-      if (client?.batch && client.prepare) {
-        try {
-          // The unique history version makes stale plans fail within the same transaction as their DDL.
-          const history = client.prepare(INSERT_HISTORY).bind(...params);
-          const statements = plan.statements.map(sql => client.prepare!(sql));
-          batchError(yield client.batch([history, ...statements]));
-        } catch (error) {
-          const winner = yield* getLatestMigration(execute, schemaName);
-          if (winner && winner.version !== latest?.version && attempt < 3) continue;
-          throw error;
-        }
-      } else {
-        for (const sql of plan.statements) yield* query(execute, sql);
-        yield* query(execute, INSERT_HISTORY, params);
-      }
-      return { ...result, applied: plan.statements.length > 0, statementsRun: plan.statements.length };
+      for (const sql of plan.statements) yield* query(execute, sql);
+      yield* query(execute, INSERT_HISTORY, params);
     }
-
-    for (const warning of result.warnings) console.warn(`[kunii/${schemaName}] ${warning}`);
-    return result;
+    return { ...result, applied: plan.statements.length > 0, statementsRun: plan.statements.length };
   }
+}
+
+function* previewSteps(options: MigrateOptions): MigrationSteps<MigrationPreview> {
+  const prepared = prepareMigration(options);
+  const affectedTables = new Set<string>();
+  let previous: Snapshot | undefined;
+  let plan: PlannedMigration = { statements: [], warnings: [] };
+  const blockers: string[] = [];
+  try {
+    const columns = yield* query<{ name: string }>(options.execute, `PRAGMA table_info(${MIGRATIONS_TABLE})`);
+    const latest = columns.length
+      ? yield* getLatestMigration(options.execute, prepared.schemaName, columns.some(column => column.name === 'schema_json'))
+      : undefined;
+    previous = latest?.schema_json ? JSON.parse(latest.schema_json) as Snapshot : undefined;
+    plan = yield* planMigration(options, prepared, latest, previous, affectedTables);
+  } catch (error) {
+    blockers.push(error instanceof Error ? error.message : String(error));
+  }
+  return {
+    currentVersion: previous?.version ?? null,
+    targetVersion: prepared.target.version ?? null,
+    affectedTables: [...affectedTables],
+    statements: plan.statements,
+    warnings: plan.warnings,
+    blockers,
+    recordsMigration: !!plan.snapshot,
+    unresolved: !!plan.unresolved,
+  };
 }
 
 /** Check whether this schema has changes newer than the recorded migration. */
@@ -373,6 +437,11 @@ export function runMigrations(options: MigrateOptions): Promise<MigrateResult> {
   return runAsync(migrationSteps(options));
 }
 
+/** Inspect the runtime plan using only reads against the live database. */
+export function previewMigrations(options: MigrateOptions): Promise<MigrationPreview> {
+  return runAsync(previewSteps(options));
+}
+
 export function hasPendingMigrations(options: MigrateOptions): Promise<boolean> {
   return runAsync(pendingSteps(options));
 }
@@ -380,4 +449,8 @@ export function hasPendingMigrations(options: MigrateOptions): Promise<boolean> 
 /** Run the same engine synchronously inside Durable Object transactionSync. */
 export function runMigrationsSync(options: MigrateOptions): MigrateResult {
   return runSync(migrationSteps(options));
+}
+
+export function previewMigrationsSync(options: MigrateOptions): MigrationPreview {
+  return runSync(previewSteps(options));
 }
