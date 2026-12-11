@@ -214,20 +214,20 @@ describe('include (relations)', () => {
       expect(m.calls[1].params[m.calls[1].params.length - 1]).toBe(3);
     });
 
-    it('hasMany with select narrows columns and always keeps the FK', async () => {
+    it('hasMany with select fetches the FK under an internal alias', async () => {
       m.respond([
         { match: 'SELECT * FROM users', rows: [{ id: 1 }] },
-        { match: 'SELECT', rows: [] },
+        { match: 'SELECT', rows: [{ id: 100, title: 'A', __kunii_match: 1 }] },
       ]);
-      await db
+      const result = await db
         .table('users')
         .include({ posts: { select: ['id', 'title'] } })
         .many();
       const sql = m.calls[1].sql;
-      // FK appended automatically.
       expect(sql).toBe(
-        'SELECT id, title, userId FROM posts WHERE userId IN (SELECT value FROM json_each(?))'
+        'SELECT id, title, userId AS __kunii_match FROM posts WHERE userId IN (SELECT value FROM json_each(?))'
       );
+      expect(result.data).toEqual([{ id: 1, posts: [{ id: 100, title: 'A' }] }]);
     });
 
     it('hasMany with select that already contains the FK does not duplicate', async () => {
@@ -282,7 +282,7 @@ describe('include (relations)', () => {
         })
         .many();
       const sql = m.calls[1].sql;
-      expect(sql).toContain('SELECT id, title, userId, ROW_NUMBER() OVER');
+      expect(sql).toContain('SELECT id, title, userId AS __kunii_match, ROW_NUMBER() OVER');
       expect(sql).toContain(
         'WHERE userId IN (SELECT value FROM json_each(?)) AND (published = ?)'
       );
@@ -319,7 +319,7 @@ describe('include with schema-derived child behavior', () => {
       .many();
 
     expect(m.calls[1].sql).toBe(
-      'SELECT id, meta ->> \'$.kind\' AS "meta.kind", userId FROM posts WHERE userId IN (SELECT value FROM json_each(?)) AND (meta ->> \'$.kind\' = ?) ORDER BY meta ->> \'$.rank\' DESC'
+      'SELECT id, meta ->> \'$.kind\' AS "meta.kind", userId AS __kunii_match FROM posts WHERE userId IN (SELECT value FROM json_each(?)) AND (meta ->> \'$.kind\' = ?) ORDER BY meta ->> \'$.rank\' DESC'
     );
     expect(m.calls[1].params).toEqual(['[1]', 'news']);
   });
@@ -376,5 +376,39 @@ describe('include with schema-derived child behavior', () => {
       'EXISTS (SELECT 1 FROM comments WHERE comments.postId = posts.id'
     );
     expect(m.calls[1].params).toEqual(['[1]', '%ship%']);
+  });
+
+  it('requires matching keys to disambiguate multiple declared foreign keys to one table', async () => {
+    const articles = createRuntimeOrm(m.execute, { tables: [...schema.tables, {
+      name: 'articles',
+      columns: [
+        { name: 'author', type: 'integer', references: { table: 'users', column: 'id' } },
+        { name: 'reviewer', type: 'integer', references: { table: 'users', column: 'id' } },
+      ],
+    }] });
+    expect(await articles.table('articles').include({ users: true }).many()).toEqual({
+      success: false, error: 'Include articles.users is ambiguous. Specify localKey and foreignKey.',
+    });
+    expect(m.calls).toHaveLength(0);
+
+    m.respond([
+      { match: 'FROM articles', rows: [{ author: 1, reviewer: 2 }] },
+      { match: 'FROM users', rows: [{ id: 2, email: 'reviewer@example.com' }] },
+    ]);
+    const selected = await articles.table('articles').include({
+      reviewerUser: { table: 'users', localKey: 'reviewer', foreignKey: 'id' },
+    }).many();
+    expect(selected.data).toEqual([{ author: 1, reviewer: 2, reviewerUser: { id: 2, email: 'reviewer@example.com' } }]);
+    expect(m.lastParams()).toEqual(['[2]']);
+  });
+
+  it('adds relation context when a custom executor throws during a related query', async () => {
+    const runtime = createRuntimeOrm(async sql => {
+      if (sql.includes('FROM posts')) throw new Error('backend unavailable');
+      return { success: true, data: [{ id: 1 }] };
+    }, schema);
+    expect(await runtime.table('users').include({ posts: true }).many()).toEqual({
+      success: false, error: 'Include users.posts (posts) failed: backend unavailable',
+    });
   });
 });

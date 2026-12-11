@@ -7,7 +7,7 @@ describe('Cloudflare ORM init', () => {
     expect(() => initKuniiDO(new MockSqlStorage(), {
       name: 'rename',
       version: 2,
-      tables: { users: { mobile: 'text renameFrom phone' } },
+      tables: { users: { columns: { mobile: { type: 'text', renameFrom: 'phone' } } } },
     })).not.toThrow();
   });
   it('runs D1 migrations once per binding object and binding name', async () => {

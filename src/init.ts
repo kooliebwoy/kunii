@@ -7,10 +7,10 @@
 
 import { autoMigrate, kunii } from './orm.js';
 import { runMigrations, type MigrateResult } from './migrations/runner.js';
-import type { DatabaseSchema } from './schema.js';
-import type { FullDbClient, OrmClient, SchemaDsl, SqlExecutor } from './types.js';
+import type { KuniiSchema } from './schema.js';
+import type { FullDbClient, OrmClient, SqlExecutor } from './types.js';
 
-export type KuniiSchema = DatabaseSchema | SchemaDsl;
+export type { KuniiSchema } from './schema.js';
 export type KuniiSchemas = Record<string, KuniiSchema>;
 export type KuniiEnv = Record<string, any>;
 export type KuniiClients<Schemas extends KuniiSchemas> = {

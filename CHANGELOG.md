@@ -1,4 +1,19 @@
-# @kuratchi/orm
+# Kunii changelog
+
+## 0.1.0
+
+### Breaking changes
+
+- Retired the string schema DSL and its named mixins. Declare schemas as plain
+  TypeScript objects using `KuniiSchemaDefinition`. Use `KuniiTableDefinition`
+  and `KuniiColumnDefinition` for definitions shared across modules. See the
+  README for schema authoring and MIGRATIONS.md for converting an existing schema.
+
+### Fixes
+
+- Eager loading follows declared foreign keys in either direction, keeps
+  automatically selected matching keys out of results, and reports related-query
+  failures with the relation name and database error.
 
 ## 0.2.3
 

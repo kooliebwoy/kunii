@@ -1,9 +1,8 @@
-import type { DatabaseSchema } from '../schema.js';
-import type { SchemaDsl } from '../types.js';
+import type { KuniiSchema } from '../schema.js';
 import { runMigrationsSync, type MigrateResult } from './runner.js';
 
 /** Adapt synchronous DO SQLite operations to the shared migration engine. */
-export function runDurableObjectMigrations(storage: any, schema: DatabaseSchema | SchemaDsl): MigrateResult {
+export function runDurableObjectMigrations(storage: any, schema: KuniiSchema): MigrateResult {
   const sql = storage?.sql ?? storage;
   if (typeof sql?.exec !== 'function') throw new Error('Expected Durable Object storage or SqlStorage');
   const transaction = typeof storage?.transactionSync === 'function'

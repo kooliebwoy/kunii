@@ -20,10 +20,26 @@ schema. Adoption never treats requested constraints as evidence that they exist.
 Unverified definitions and unapplied constraints remain pending. Snapshots written
 before this verification format are re-inspected before using the fast path.
 
+## Converting a schema definition
+
+The TypeScript schema replaces the retired string DSL. Move index definitions
+under their owning tables and use shared TypeScript column exports for reuse.
+Keep the schema name, version, table and column order, and effective definitions
+when the conversion only changes syntax. A change to an effective constraint,
+default, or physical name needs a forward migration.
+
+Preserve the exact SQL expression for existing defaults when converting. The
+old `default now` used `(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`, which you can
+express with `default: { sql: "(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))" }`.
+
+If your database was created from the old quick-start enum example, inspect
+the live table definition for the `CHECK` constraint before converting. Adding
+a missing `CHECK` needs a forward version, and existing rows must satisfy it.
+
 ## Column identity
 
-Normalized columns accept `renameFrom`. The string DSL accepts
-`mobile: 'text renameFrom phone'`.
+Set `renameFrom` on the destination column, for example
+`mobile: { type: 'text', renameFrom: 'phone' }`.
 
 - Source only present means native rename.
 - Destination only present means already satisfied.

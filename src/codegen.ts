@@ -1,5 +1,5 @@
 /**
- * Type generation from a schema DSL or normalized DatabaseSchema.
+ * Type generation from a TypeScript definition or normalized schema.
  *
  * Produces a `.d.ts` source string that gives full row-type inference
  * across the chain. The user types their `db` as the generated `XxxOrm`
@@ -39,8 +39,7 @@
  *     types are still `any` on the chain. (Future Phase E.)
  */
 
-import { ensureNormalizedSchema, type DatabaseSchema, type Column } from './schema.js';
-import type { SchemaDsl } from './types.js';
+import { ensureNormalizedSchema, type KuniiSchema, type Column } from './schema.js';
 
 export type GenerateTypesOptions = {
   /**
@@ -67,10 +66,10 @@ export type GenerateTypesOptions = {
 /**
  * Generate a `.d.ts` source string from a schema.
  *
- * Accepts both `SchemaDsl` (DSL form) and `DatabaseSchema` (normalized).
+ * Accepts a TypeScript definition or a normalized schema.
  */
 export function generateTypes(
-  schema: SchemaDsl | DatabaseSchema,
+  schema: KuniiSchema,
   options: GenerateTypesOptions = {}
 ): string {
   const normalized = ensureNormalizedSchema(schema);

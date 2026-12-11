@@ -3,15 +3,15 @@ import { abortAllDurableObjects, runInDurableObject } from 'cloudflare:test';
 import { describe, expect, it } from 'vitest';
 import { initKuniiDO } from '../../src/init.js';
 import { runDurableObjectMigrations } from '../../src/migrations/durable-object.js';
-import type { SchemaDsl } from '../../src/types.js';
+import type { KuniiColumnDefinition, KuniiSchemaDefinition } from '../../src/schema.js';
 
 function object() {
   const id = env.TEST_DO.idFromName(crypto.randomUUID());
   return { id, stub: env.TEST_DO.get(id) };
 }
 
-function schema(version: number, extra: Record<string, string> = {}): SchemaDsl {
-  return { name: 'lifecycle', version, tables: { lifecycle: { id: 'integer primary key', email: 'text', ...extra } } };
+function schema(version: number, extra: Record<string, KuniiColumnDefinition> = {}): KuniiSchemaDefinition {
+  return { name: 'lifecycle', version, tables: { lifecycle: { columns: { id: { type: 'integer', primaryKey: true }, email: { type: 'text' }, ...extra } } } };
 }
 
 describe('Durable Object migration lifecycle', () => {
@@ -23,7 +23,7 @@ describe('Durable Object migration lifecycle', () => {
       await state.storage.setAlarm(alarm);
       initKuniiDO(state.storage, schema(1));
       state.storage.sql.exec("INSERT INTO lifecycle VALUES (1, 'a')");
-      initKuniiDO(state.storage, schema(2, { email: 'text not null unique' }));
+      initKuniiDO(state.storage, schema(2, { email: { type: 'text', notNull: true, unique: true } }));
       const value = await state.storage.get('lifecycle-sentinel');
       const actualAlarm = await state.storage.getAlarm();
       await state.storage.deleteAlarm();
@@ -39,7 +39,7 @@ describe('Durable Object migration lifecycle', () => {
       state.storage.sql.exec('CREATE TABLE lifecycle (id INTEGER PRIMARY KEY, email TEXT, unmanaged TEXT)');
       state.storage.sql.exec('CREATE INDEX lifecycle_unmanaged ON lifecycle(unmanaged)');
       state.storage.sql.exec("INSERT INTO lifecycle VALUES (1, 'a', 'keep')");
-      const migration = runDurableObjectMigrations(state.storage, schema(2, { phone: 'text' }));
+      const migration = runDurableObjectMigrations(state.storage, schema(2, { phone: { type: 'text' } }));
       return {
         migration,
         rows: state.storage.sql.exec('SELECT unmanaged, phone FROM lifecycle').toArray(),
@@ -57,7 +57,7 @@ describe('Durable Object migration lifecycle', () => {
       let microtaskRan = false;
       queueMicrotask(() => { microtaskRan = true; });
       const client = initKuniiDO(state.storage, schema(1));
-      const migration = runDurableObjectMigrations(state.storage, schema(2, { phone: 'text' }));
+      const migration = runDurableObjectMigrations(state.storage, schema(2, { phone: { type: 'text' } }));
       return {
         microtaskRan, promise: migration instanceof Promise, client: !!client,
         columns: state.storage.sql.exec('PRAGMA table_info(lifecycle)').toArray().map(row => row.name),
@@ -74,7 +74,7 @@ describe('Durable Object migration lifecycle', () => {
       let message = '';
       try {
         state.storage.transactionSync(() => {
-          initKuniiDO(state.storage, schema(2, { email: 'text not null unique' }));
+          initKuniiDO(state.storage, schema(2, { email: { type: 'text', notNull: true, unique: true } }));
           throw new Error('outer rollback');
         });
       } catch (error) { message = (error as Error).message; }
@@ -98,7 +98,7 @@ describe('Durable Object migration lifecycle', () => {
       state.storage.sql.exec("INSERT INTO lifecycle VALUES (1, 'same'), (2, 'same')");
       return state.storage.transactionSync(() => {
         state.storage.sql.exec("INSERT INTO lifecycle VALUES (3, 'outer')");
-        const target = schema(2, { email: 'text unique' });
+        const target = schema(2, { email: { type: 'text', unique: true } });
         let message = '';
         try { initKuniiDO(state.storage, target); }
         catch (error) { message = (error as Error).message; }
@@ -117,15 +117,15 @@ describe('Durable Object migration lifecycle', () => {
     const { id, stub } = object();
     await runInDurableObject(stub, (instance, state) => {
       (instance as any).lifecycleMarker = 'old instance';
-      initKuniiDO(state.storage, schema(1, { phone: 'text' }));
+      initKuniiDO(state.storage, schema(1, { phone: { type: 'text' } }));
       state.storage.sql.exec("INSERT INTO lifecycle VALUES (1, 'a', 'keep')");
-      initKuniiDO(state.storage, schema(2, { mobile: 'text renameFrom phone' }));
+      initKuniiDO(state.storage, schema(2, { mobile: { type: 'text', renameFrom: 'phone' } }));
     });
     await abortAllDurableObjects();
     const reopened = env.TEST_DO.get(id);
     const result = await runInDurableObject(reopened, (instance, state) => {
-      const repeated = runDurableObjectMigrations(state.storage, schema(2, { mobile: 'text renameFrom phone' }));
-      const rollback = runDurableObjectMigrations(state.storage, schema(1, { phone: 'text' }));
+      const repeated = runDurableObjectMigrations(state.storage, schema(2, { mobile: { type: 'text', renameFrom: 'phone' } }));
+      const rollback = runDurableObjectMigrations(state.storage, schema(1, { phone: { type: 'text' } }));
       return {
         marker: (instance as any).lifecycleMarker ?? null, repeated, rollback,
         rows: state.storage.sql.exec('SELECT mobile FROM lifecycle').toArray(),
@@ -140,7 +140,7 @@ describe('Durable Object migration lifecycle', () => {
   it('serializes simultaneous RPC initialization calls without duplicate migrations', async () => {
     const { stub } = object();
     expect((await stub.initializeSchema(schema(1))).success).toBe(true);
-    const target = schema(2, { created: 'text default now' });
+    const target = schema(2, { created: { type: 'text', default: { sql: "(strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))" } } });
     const results = await Promise.all(Array.from({ length: 16 }, () => stub.initializeSchema(target)));
     expect(results.every(result => result.success)).toBe(true);
     expect(await stub.exec("SELECT version FROM _kuratchi_migrations WHERE schema_name = 'lifecycle' ORDER BY version")).toEqual([{ version: 1 }, { version: 2 }]);
@@ -153,7 +153,7 @@ describe('Durable Object migration lifecycle', () => {
     await right.initializeSchema(schema(1));
     await left.exec("INSERT INTO lifecycle VALUES (1, 'left')");
     await right.exec("INSERT INTO lifecycle VALUES (1, 'right')");
-    await left.initializeSchema(schema(2, { phone: 'text' }));
+    await left.initializeSchema(schema(2, { phone: { type: 'text' } }));
     expect(await left.exec('SELECT email, phone FROM lifecycle')).toEqual([{ email: 'left', phone: null }]);
     expect(await right.exec('SELECT * FROM lifecycle')).toEqual([{ id: 1, email: 'right' }]);
     expect(await right.exec("SELECT version FROM _kuratchi_migrations WHERE schema_name = 'lifecycle'")).toEqual([{ version: 1 }]);
@@ -162,9 +162,9 @@ describe('Durable Object migration lifecycle', () => {
   it('uses attached transaction support through the raw SQL alias and guards a bare wrapper', async () => {
     const { stub } = object();
     const result = await runInDurableObject(stub, (_instance, state) => {
-      initKuniiDO(state.storage, schema(1, { phone: 'text' }));
+      initKuniiDO(state.storage, schema(1, { phone: { type: 'text' } }));
       state.storage.sql.exec("INSERT INTO lifecycle VALUES (1, 'a', 'keep')");
-      const target = schema(2, { mobile: 'text renameFrom phone' });
+      const target = schema(2, { mobile: { type: 'text', renameFrom: 'phone' } });
       let message = '';
       try { initKuniiDO({ exec: state.storage.sql.exec.bind(state.storage.sql) }, target); }
       catch (error) { message = (error as Error).message; }

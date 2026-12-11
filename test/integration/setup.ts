@@ -27,7 +27,7 @@ declare module 'cloudflare:workers' {
 
 // Tables listed in dependency order (children before parents) so the
 // per-test reset can delete without tripping FK constraints.
-const TABLES = ['comments', 'posts', 'events', 'users'] as const;
+const TABLES = ['assignments', 'members', 'comments', 'posts', 'events', 'users'] as const;
 type TableName = (typeof TABLES)[number];
 
 // ── D1 setup ─────────────────────────────────────────────────

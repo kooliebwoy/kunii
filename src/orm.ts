@@ -6,13 +6,13 @@
 
 import type {
   Primitive, Where, OrderBy, SqlExecutor, SqlCondition,
-  FullDbClient, IncludeSpec, IncludeConfig, QueryResult, Table,
+  FullDbClient, IncludeSpec, IncludeConfig, QueryResult, SelectSpec, Table,
   BatchCallback, BatchResult, BatchTable, BatchTransaction, OrmClient,
   OrmAdapterConfig,
 } from './types.js';
 import { ensureNormalizedSchema } from './schema.js';
 import { runDurableObjectMigrations } from './migrations/durable-object.js';
-import type { DatabaseSchema } from './schema.js';
+import type { DatabaseSchema, KuniiSchema } from './schema.js';
 
 // â”€â”€ Helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
@@ -28,13 +28,46 @@ function isObject(v: any): v is Record<string, any> {
  *   { table: 'posts', foreignKey: 'userId', localKey: 'id' }
  *
  * Relations are derived from the schema's `references` declarations on
- * column definitions (`'integer -> users.id'` in the DSL).
+ * column definitions (for example `references: { table: 'users', column: 'id' }`).
  */
 type Relation = {
   table: string;
   foreignKey: string;
   localKey: string;
 };
+
+type IncludeRelation = Relation & { single: boolean };
+
+type IncludeMetadata = {
+  columnsByTable: Map<string, Set<string>>;
+  relationsByTable: Map<string, Map<string, IncludeRelation[]>>;
+};
+
+type PlannedInclude = {
+  as: string;
+  config: IncludeConfig;
+  relation: IncludeRelation;
+  /** For unmodeled tables, preserve the conventional key lookup on returned rows. */
+  conventionalKeys?: string[];
+};
+
+type IncludeProjection = {
+  sql: string;
+  matchingAliases: Map<string, string>;
+  hidden: Set<string>;
+  usedNames: Set<string>;
+};
+
+function includeIdentifier(name: string): string {
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name : `"${name.replace(/"/g, '""')}"`;
+}
+
+function reserveIncludeAlias(base: string, usedNames: Set<string>): string {
+  let alias = base;
+  for (let suffix = 1; usedNames.has(alias.toLowerCase()); suffix++) alias = `${base}_${suffix}`;
+  usedNames.add(alias.toLowerCase());
+  return alias;
+}
 
 // ── JSON path helpers ───────────────────────────────────────
 //
@@ -563,7 +596,8 @@ class QueryBuilder<Row = any> {
     private readonly _allColumns?: Set<string>,
     private readonly _relations?: Map<string, Relation>,
     private readonly _relationsByTable?: Map<string, Map<string, Relation>>,
-    private readonly _jsonColsByTable?: Map<string, Set<string>>
+    private readonly _jsonColsByTable?: Map<string, Set<string>>,
+    private readonly includeMetadata?: IncludeMetadata,
   ) {}
 
   /** Build the WHERE compile context for this builder. */
@@ -1046,7 +1080,19 @@ class QueryBuilder<Row = any> {
   }
 
   async many(): Promise<QueryResult<Row[]>> {
-    const sel = compileSelect(this.selectCols, this._jsonCols);
+    if (!this.includeSpec) return this.selectMany(compileSelect(this.selectCols, this._jsonCols));
+    try {
+      const includes = this.planIncludes(this.includeSpec, this.selectCols);
+      const projection = this.includeProjection(this.selectCols, includes);
+      const result = await this.selectMany(projection.sql);
+      if (!result.success || !result.data?.length) return result;
+      return { success: true, data: await this.applyIncludes(result.data, includes, projection) };
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  private async selectMany(sel: string): Promise<QueryResult<Row[]>> {
     const w = compileWhereGroupsWithRaw(
       this.whereGroups,
       this.rawWhereGroups,
@@ -1063,13 +1109,7 @@ class QueryBuilder<Row = any> {
       .join(' ');
     const ret = await this.execute(sql, [...w.params, ...gh.params]);
     if (!ret || ret.success === false) return ret as any;
-    let rows = ((ret as any).data ?? (ret as any).results ?? []) as Row[];
-
-    if (this.includeSpec && rows.length) {
-      rows = await this.applyIncludes(rows, this.includeSpec);
-    }
-
-    return { success: true, data: rows } as QueryResult<Row[]>;
+    return { success: true, data: ret.data ?? ret.results ?? [] };
   }
 
   async first(): Promise<QueryResult<Row | undefined>> {
@@ -1121,25 +1161,77 @@ class QueryBuilder<Row = any> {
     return name.endsWith('s') ? name.slice(0, -1) : name;
   }
 
-  /**
-   * Build the column list for an include's child SELECT.
-   *
-   * - If `select` is provided, use it (rewriting JSON paths) and ALWAYS
-   *   add the FK column at the end so the loader can stitch rows back to
-   *   their parents (de-duplicated if the user already requested it).
-   * - Otherwise SELECT *.
-   */
-  private compileIncludeSelect(
-    includeTable: string,
-    fkColumn: string,
-    select: string[] | undefined,
-    childJsonCols: Set<string> | undefined
-  ): string {
-    if (!select || !select.length) return '*';
-    const requested = new Set(select);
-    const cols = [...select];
-    if (!requested.has(fkColumn)) cols.push(fkColumn);
-    return compileSelect(cols, childJsonCols);
+  private planIncludes(spec: IncludeSpec, select?: SelectSpec): PlannedInclude[] {
+    const plans: PlannedInclude[] = [];
+    for (const [key, value] of Object.entries(spec)) {
+      if (value === false) continue;
+      const config = typeof value === 'object' && value ? value : {};
+      const table = config.table ?? key;
+      const as = config.as ?? key;
+      const declared = this.includeMetadata?.relationsByTable.get(this.tableName)?.get(table) ?? [];
+      const matches = declared.filter(link =>
+        (config.localKey === undefined || config.localKey === link.localKey) &&
+        (config.foreignKey === undefined || config.foreignKey === link.foreignKey));
+      if (matches.length > 1) {
+        throw new Error(`Include ${this.tableName}.${as} is ambiguous. Specify localKey and foreignKey.`);
+      }
+      if (matches.length === 1) {
+        const link = matches[0];
+        plans.push({ as, config, relation: { ...link, single: config.single ?? link.single } });
+        continue;
+      }
+      if (declared.length && (config.localKey === undefined || config.foreignKey === undefined)) {
+        throw new Error(`Include ${this.tableName}.${as} does not match a declared foreign key. Check localKey and foreignKey.`);
+      }
+
+      const conventional = [`${this.singularize(table)}Id`, `${table}Id`];
+      const useConvention = config.localKey === undefined && config.foreignKey === undefined;
+      const localKey = useConvention ? conventional.find(column => this._allColumns?.has(column) ||
+        (Array.isArray(select) ? select.includes(column) : select?.[column] === true || select?.[column] === column)) : undefined;
+      plans.push({
+        as,
+        config,
+        relation: {
+          table,
+          localKey: localKey ?? config.localKey ?? 'id',
+          foreignKey: config.foreignKey ?? (localKey ? 'id' : `${this.singularize(this.tableName)}Id`),
+          single: config.single ?? (localKey !== undefined),
+        },
+        conventionalKeys: useConvention && !localKey && !this._allColumns ? conventional : undefined,
+      });
+    }
+    return plans;
+  }
+
+  private includeProjection(select: SelectSpec | undefined, plans: PlannedInclude[], matchKey?: string): IncludeProjection {
+    let sql = compileSelect(select, this._jsonCols);
+    const fields = Array.isArray(select) ? select : Object.keys(select ?? {});
+    const usedNames = new Set([...(this._allColumns ?? []), ...fields].map(column => column.toLowerCase()));
+    if (Array.isArray(select)) {
+      for (const field of select) {
+        const alias = /\s+AS\s+(?:"([^"]+)"|([\w]+))\s*$/i.exec(field);
+        if (alias) usedNames.add((alias[1] ?? alias[2]).toLowerCase());
+      }
+    }
+    const hidden = new Set<string>();
+    const matchingAliases = new Map<string, string>();
+    const selectsAll = sql === '*' || (Array.isArray(select) && select.some(field => field === '*' || field === `${this.tableName}.*`));
+    if (!selectsAll) {
+      const keys = new Set(plans.map(plan => plan.relation.localKey));
+      if (matchKey !== undefined) keys.add(matchKey);
+      for (const key of keys) {
+        const alreadySelected = Array.isArray(select) ? select.includes(key) : select?.[key] === true || select?.[key] === key;
+        if (alreadySelected) continue;
+        if ((this.groupCols?.length || isObject(select) && Object.values(select).some(isObject)) && !this.groupCols?.includes(key)) {
+          throw new Error(`Include on ${this.tableName} needs ${key} in the GROUP BY to match rows.`);
+        }
+        const alias = reserveIncludeAlias('__kunii_match', usedNames);
+        sql += `, ${includeIdentifier(key)} AS ${alias}`;
+        matchingAliases.set(key, alias);
+        hidden.add(alias);
+      }
+    }
+    return { sql, matchingAliases, hidden, usedNames };
   }
 
   /**
@@ -1153,7 +1245,7 @@ class QueryBuilder<Row = any> {
     userWhere: Where | undefined,
     childTable: string
   ): { sql: string; params: any[] } {
-    const fkClause = `${fkColumn} IN (SELECT value FROM json_each(?))`;
+    const fkClause = `${includeIdentifier(fkColumn)} IN (SELECT value FROM json_each(?))`;
     const fkParam = JSON.stringify(parentIds);
     if (!userWhere || Object.keys(userWhere).length === 0) {
       return { sql: `WHERE ${fkClause}`, params: [fkParam] };
@@ -1181,141 +1273,83 @@ class QueryBuilder<Row = any> {
       this.execute,
       this.fullClient,
       this._jsonColsByTable?.get(tableName),
-      undefined,
+      this.includeMetadata?.columnsByTable.get(tableName),
       this._relationsByTable?.get(tableName),
       this._relationsByTable,
-      this._jsonColsByTable
+      this._jsonColsByTable,
+      this.includeMetadata
     );
   }
 
-  private async applyIncludes(rows: any[], spec: IncludeSpec): Promise<any[]> {
-    const out = [...rows];
-    for (const [key, rawCfg] of Object.entries(spec)) {
-      const cfg: IncludeConfig =
-        typeof rawCfg === 'boolean' ? {} : (rawCfg || {});
-      const includeTable = cfg.table ?? key;
-      const as = cfg.as ?? key;
-      const childJsonCols = this._jsonColsByTable?.get(includeTable);
+  private async applyIncludes(rows: any[], plans: PlannedInclude[], projection: IncludeProjection): Promise<any[]> {
+    if (!plans.length && !projection.hidden.size) return rows;
+    const out = rows.map(row => {
+      const visible = { ...row };
+      for (const key of projection.hidden) delete visible[key];
+      return visible;
+    });
+    if (!rows.length) return out;
 
-      const candidateFkCols = [
-        `${this.singularize(includeTable)}Id`,
-        `${includeTable}Id`,
-      ];
-      const sample = out[0] || {};
-      const parentFkCol = candidateFkCols.find((c) => c in sample);
-
-      // ── belongsTo: parent row holds the FK to a single child ─────
-      if (parentFkCol) {
-        const ids = Array.from(
-          new Set(out.map((r) => r[parentFkCol]).filter((v) => v != null))
-        );
-        if (!ids.length) continue;
-
-        const where = this.compileIncludeWhere(
-          'id',
-          ids,
-          cfg.where,
-          includeTable
-        );
-        const order = compileOrderBy(cfg.orderBy, childJsonCols);
-        const sel = this.compileIncludeSelect(
-          includeTable,
-          'id',
-          cfg.select,
-          childJsonCols
-        );
-        const sqlParts = [
-          `SELECT ${sel} FROM ${includeTable}`,
-          where.sql,
-          order,
-        ].filter(Boolean);
-        const sql = sqlParts.join(' ');
-
-        const ret = await this.execute(sql, where.params);
-        if (ret && ret.success !== false) {
-          let rows2 = ((ret as any).data ?? (ret as any).results ?? []) as any[];
-          if (cfg.include && rows2.length) {
-            rows2 = await this.makeChildBuilder(includeTable).applyIncludes(rows2, cfg.include);
-          }
-          const map = new Map(rows2.map((r) => [r.id, r]));
-          for (const r of out) (r as any)[as] = map.get(r[parentFkCol]);
-        }
-        continue;
-      }
-
-      // ── hasMany: child holds the FK back to parent ───────────────
-      const localKey = cfg.localKey ?? 'id';
-      const foreignKey =
-        cfg.foreignKey ?? `${this.singularize(this.tableName)}Id`;
-      const ids = Array.from(
-        new Set(out.map((r) => r[localKey]).filter((v) => v != null))
-      );
-      if (!ids.length) {
-        // Still need to default to empty arrays for parents.
-        for (const r of out) (r as any)[as] = [];
-        continue;
-      }
-
-      const where = this.compileIncludeWhere(
-        foreignKey,
-        ids,
-        cfg.where,
-        includeTable
-      );
-      const order = compileOrderBy(cfg.orderBy, childJsonCols);
-      const sel = this.compileIncludeSelect(
-        includeTable,
-        foreignKey,
-        cfg.select,
-        childJsonCols
-      );
-
-      let sql: string;
-      let params: any[];
-
-      if (typeof cfg.limit === 'number' && cfg.limit > 0) {
-        // Per-parent top-N via window function. `ROW_NUMBER()` partitions
-        // by the FK and ranks each child within its parent's group, then
-        // an outer SELECT keeps only those with rn <= limit. This way
-        // every parent gets up to `limit` children (not `limit` total).
-        const orderForWindow = order
-          ? order.replace(/^ORDER BY\s+/i, '')
-          : foreignKey; // arbitrary but stable order if user didn't pick one
-        const inner = [
-          `SELECT ${sel === '*' ? '*' : sel}, ROW_NUMBER() OVER (PARTITION BY ${foreignKey} ORDER BY ${orderForWindow}) AS __rn`,
-          `FROM ${includeTable}`,
-          where.sql,
-        ].join(' ');
-        sql = `SELECT * FROM (${inner}) WHERE __rn <= ?`;
-        params = [...where.params, cfg.limit];
-      } else {
-        const sqlParts = [
-          `SELECT ${sel} FROM ${includeTable}`,
-          where.sql,
-          order,
-        ].filter(Boolean);
-        sql = sqlParts.join(' ');
-        params = where.params;
-      }
-
-      const ret = await this.execute(sql, params);
-      if (ret && ret.success !== false) {
-        let rows2 = ((ret as any).data ?? (ret as any).results ?? []) as any[];
-        if (cfg.include && rows2.length) {
-          rows2 = await this.makeChildBuilder(includeTable).applyIncludes(rows2, cfg.include);
-        }
-        const groups = new Map<any, any[]>();
-        for (const r of rows2) {
-          const k = (r as any)[foreignKey];
-          // Drop the synthetic __rn column from window-function results.
-          if ('__rn' in r) delete r.__rn;
-          if (!groups.has(k)) groups.set(k, []);
-          groups.get(k)!.push(r);
-        }
-        for (const r of out) (r as any)[as] = groups.get((r as any)[localKey]) ?? [];
+    for (const plan of plans) {
+      const { as, config } = plan;
+      const conventionalKey = plan.conventionalKeys?.find(key => Object.hasOwn(rows[0], key));
+      const relation = conventionalKey
+        ? { ...plan.relation, localKey: conventionalKey, foreignKey: 'id', single: config.single ?? true }
+        : plan.relation;
+      const sourceKey = projection.matchingAliases.get(relation.localKey) ?? relation.localKey;
+      const sourceValues = rows.map(row => row[sourceKey]);
+      const ids = [...new Set(sourceValues.filter(value => value != null))];
+      const groups = ids.length ? await this.loadInclude(plan, relation, ids) : new Map<any, any[]>();
+      for (let i = 0; i < out.length; i++) {
+        const matches = groups.get(sourceValues[i]);
+        out[i][as] = relation.single ? matches?.[0] : matches ?? [];
       }
     }
     return out;
+  }
+
+  private async loadInclude(plan: PlannedInclude, relation: IncludeRelation, ids: any[]): Promise<Map<any, any[]>> {
+    const { table, foreignKey } = relation;
+    const { config } = plan;
+    const child = this.makeChildBuilder(table);
+    const nested = config.include ? child.planIncludes(config.include, config.select) : [];
+    const projection = child.includeProjection(config.select, nested, foreignKey);
+    const where = this.compileIncludeWhere(foreignKey, ids, config.where, table);
+    const order = compileOrderBy(config.orderBy, child._jsonCols);
+    const from = `FROM ${includeIdentifier(table)}`;
+    let sql = [`SELECT ${projection.sql}`, from, where.sql, order].filter(Boolean).join(' ');
+    let params = where.params;
+    if (!relation.single && typeof config.limit === 'number' && config.limit > 0) {
+      const key = includeIdentifier(foreignKey);
+      const rank = reserveIncludeAlias('__rn', projection.usedNames);
+      projection.hidden.add(rank);
+      const windowOrder = order ? order.replace(/^ORDER BY /i, '') : key;
+      const inner = `SELECT ${projection.sql}, ROW_NUMBER() OVER (PARTITION BY ${key} ORDER BY ${windowOrder}) AS ${rank} ${from} ${where.sql}`;
+      sql = `SELECT * FROM (${inner}) WHERE ${rank} <= ? ORDER BY ${rank}`;
+      params = [...params, config.limit];
+    }
+
+    const context = `Include ${this.tableName}.${plan.as} (${table}) failed`;
+    let result: QueryResult<any>;
+    try {
+      result = await this.execute(sql, params);
+    } catch (error) {
+      throw new Error(`${context}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    }
+    if (!result?.success) throw new Error(`${context}: ${result?.error ?? 'No successful query result'}`);
+
+    const rawRows = (result.data ?? result.results ?? []) as any[];
+    const matchingKey = projection.matchingAliases.get(foreignKey) ?? foreignKey;
+    const matchValues = rawRows.map(row => row[matchingKey]);
+    const visibleRows = await child.applyIncludes(rawRows, nested, projection);
+    const groups = new Map<any, any[]>();
+    for (let i = 0; i < visibleRows.length; i++) {
+      const key = matchValues[i];
+      const group = groups.get(key);
+      if (group) group.push(visibleRows[i]);
+      else groups.set(key, [visibleRows[i]]);
+    }
+    return groups;
   }
 }
 
@@ -1333,6 +1367,14 @@ export function createRuntimeOrm(
   // Keyed by parent table name, then by relation name (= child table).
   // E.g. { users: { posts: { table: 'posts', foreignKey: 'userId', localKey: 'id' } } }
   const relationsByTable = new Map<string, Map<string, Relation>>();
+  const includeMetadata: IncludeMetadata = { columnsByTable: schemaColumnsByTable, relationsByTable: new Map() };
+  const registerInclude = (from: string, link: IncludeRelation) => {
+    let targets = includeMetadata.relationsByTable.get(from);
+    if (!targets) includeMetadata.relationsByTable.set(from, targets = new Map());
+    const links = targets.get(link.table);
+    if (links) links.push(link);
+    else targets.set(link.table, [link]);
+  };
 
   if (schema?.tables) {
     for (const table of schema.tables) {
@@ -1351,7 +1393,7 @@ export function createRuntimeOrm(
     // the child table name.
     for (const table of schema.tables) {
       for (const col of table.columns) {
-        const ref = (col as any).references;
+        const ref = col.references;
         if (!ref || !ref.table || !ref.column) continue;
         // Parent: ref.table. Child: table.name. FK: col.name. LocalKey: ref.column.
         let parentRelations = relationsByTable.get(ref.table);
@@ -1363,11 +1405,14 @@ export function createRuntimeOrm(
         // to the same parent from the same child (rare), the second
         // overwrites — users with that shape can use named relations
         // (a future feature) or fall back to db.raw.
-        parentRelations.set(table.name, {
+        const relation = {
           table: table.name,
           foreignKey: col.name,
           localKey: ref.column,
-        });
+        };
+        parentRelations.set(table.name, relation);
+        registerInclude(ref.table, { ...relation, single: false });
+        registerInclude(table.name, { table: ref.table, foreignKey: ref.column, localKey: col.name, single: true });
       }
     }
   }
@@ -1392,7 +1437,8 @@ export function createRuntimeOrm(
       allColumns,
       relations,
       relationsByTable,
-      jsonColsByTable
+      jsonColsByTable,
+      includeMetadata
     ) as unknown as Table<Row>;
   }
 
@@ -1654,14 +1700,14 @@ function d1Executor(database: any): { execute: SqlExecutor; fullClient: FullDbCl
  */
 export function autoMigrate(
   storage: any,
-  schema: DatabaseSchema | any
+  schema: KuniiSchema
 ): void;
 export function autoMigrate(
-  bindings: Record<string, DatabaseSchema | any>
+  bindings: Record<string, KuniiSchema>
 ): { request: (ctx: any, next: () => Promise<Response>) => Promise<Response> };
 export function autoMigrate(
   arg0: any,
-  schema?: any
+  schema?: KuniiSchema
 ): void | { request: (ctx: any, next: () => Promise<Response>) => Promise<Response> } {
   // DO synchronous form: autoMigrate(storage, schema).
   if (schema !== undefined) {
@@ -1678,10 +1724,10 @@ export function autoMigrate(
   if (typeof (arg0 as any).exec === 'function' || typeof (arg0 as any).sql?.exec === 'function') {
     throw new Error('[kunii] autoMigrate(storage) called without a schema. Pass `autoMigrate(ctx.storage, schema)` for the DO form.');
   }
-  return autoMigrateMiddleware(arg0 as Record<string, DatabaseSchema | any>);
+  return autoMigrateMiddleware(arg0 as Record<string, KuniiSchema>);
 }
 
-function autoMigrateDO(storageOrSql: any, schema: any): void {
+function autoMigrateDO(storageOrSql: any, schema: KuniiSchema): void {
   const sql = storageOrSql?.sql ?? storageOrSql;
   const transactionSync = typeof storageOrSql?.transactionSync === 'function'
     ? storageOrSql.transactionSync.bind(storageOrSql)
@@ -1705,7 +1751,7 @@ function autoMigrateDO(storageOrSql: any, schema: any): void {
 }
 
 function autoMigrateMiddleware(
-  bindings: Record<string, DatabaseSchema | any>
+  bindings: Record<string, KuniiSchema>
 ): { request: (ctx: any, next: () => Promise<Response>) => Promise<Response> } {
   const migratedBindings = new Set<string>();
   return {
@@ -1779,7 +1825,7 @@ function autoMigrateMiddleware(
  * ```
  */
 export function assertSchemaInSync(
-  bindings: Record<string, DatabaseSchema | any>
+  bindings: Record<string, KuniiSchema>
 ): { request: (ctx: any, next: () => Promise<Response>) => Promise<Response> } {
   let checked = false;
   return {
@@ -2015,7 +2061,7 @@ async function commitBatch(
  */
 export function kuniiORM(
   binding: any | (() => any) | OrmAdapterConfig,
-  schema?: Pick<DatabaseSchema, 'tables'> | any
+  schema?: KuniiSchema
 ): OrmClient {
   const normalizedSchema = schema ? ensureNormalizedSchema(schema) : undefined;
 

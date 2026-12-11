@@ -110,13 +110,15 @@ export interface FullDbClient {
 //
 // `where` predicates compose with the FK match. `orderBy` controls per-
 // parent ordering when `limit` is set, and overall row order otherwise.
-// `select` narrows columns just like the table-level select; the FK
-// column is always loaded so we can stitch rows to parents.
+// `select` narrows the returned columns. Matching keys are loaded internally
+// when the projection omits them.
 
 export type IncludeConfig = {
   as?: string;
   single?: boolean;
+  /** Matching column on the current table. Specify it to disambiguate a link. */
   localKey?: string;
+  /** Matching column on the included table. */
   foreignKey?: string;
   table?: string;
   /** Filter the child rows. */
@@ -125,7 +127,7 @@ export type IncludeConfig = {
   orderBy?: OrderBy;
   /** Per-parent row cap. Without orderBy, picks an arbitrary top-N. */
   limit?: number;
-  /** Narrow the columns loaded for child rows. FK is always included. */
+  /** Narrow the columns returned for related rows. */
   select?: string[];
   /** Nested relations to load on the included rows. */
   include?: IncludeSpec;
@@ -295,37 +297,6 @@ export type BatchCallback = (tx: BatchTransaction) => Promise<void> | void;
  */
 export type OrmClient = Record<string, Table> & {
   batch(callback: BatchCallback): Promise<BatchResult>;
-};
-
-// ── Schema DSL ──────────────────────────────────────────────
-
-export type ColumnDefString = string;
-export type TableDsl = Record<string, ColumnDefString | true>;
-export type MixinsDsl = Record<string, TableDsl>;
-
-export type IndexDsl = {
-  columns: string[];
-  unique?: boolean;
-};
-
-export type TableIndexesDsl = Record<string, IndexDsl>;
-
-export type Fts5TableDsl = {
-  module: 'fts5';
-  columns: string[];
-  /** Additional trusted FTS5 arguments, for example `tokenize='porter unicode61'`. */
-  options?: string[];
-};
-
-export type VirtualTableDsl = Fts5TableDsl;
-
-export type SchemaDsl = {
-  name: string;
-  version: number;
-  mixins?: MixinsDsl;
-  tables: Record<string, TableDsl>;
-  indexes?: Record<string, TableIndexesDsl>;
-  virtualTables?: Record<string, VirtualTableDsl>;
 };
 
 // ── Adapter Config (advanced — custom executors only) ────────

@@ -373,7 +373,7 @@ for (const backend of backends) {
       expect(ada.posts.map((p: any) => p.id)).toEqual([102, 101]);
     });
 
-    it('select narrows columns and always retains the FK for stitching', async () => {
+    it('keeps automatically selected foreign keys out of returned child rows', async () => {
       const res = await db.users
         .include({
           posts: {
@@ -384,11 +384,9 @@ for (const backend of backends) {
         })
         .where({ id: 1 })
         .first();
-      // Children only have id, title, and userId (FK auto-added) — no
-      // other columns like published/createdAt.
       expect(res.data.posts).toHaveLength(3);
       const sample = res.data.posts[0];
-      expect(Object.keys(sample).sort()).toEqual(['id', 'title', 'userId']);
+      expect(Object.keys(sample).sort()).toEqual(['id', 'title']);
     });
 
     it('combines where + orderBy + limit + select', async () => {
@@ -410,7 +408,6 @@ for (const backend of backends) {
       expect(Object.keys(res.data.posts[0]).sort()).toEqual([
         'id',
         'title',
-        'userId',
       ]);
     });
 
@@ -428,8 +425,56 @@ for (const backend of backends) {
         .first();
 
       expect(res.data.posts).toEqual([
-        { id: 102, 'meta.kind': 'news', userId: 1 },
+        { id: 102, 'meta.kind': 'news' },
       ]);
+    });
+
+    it('follows a declared custom foreign key in both directions through projections', async () => {
+      await db.members.insert({ id: 70, handle: 'ada', name: 'Ada' });
+      await db.assignments.insert([
+        { id: 1, ownerRef: 'ada', title: 'First' },
+        { id: 2, ownerRef: null, title: 'Unassigned' },
+        { id: 3, ownerRef: 'ada', title: 'Second' },
+      ]);
+      const assignments = await db.assignments
+        .select({ title: true, ownerRef: 'title', __kunii_match: 'title' })
+        .include({ owner: { table: 'members', select: ['name'] } })
+        .orderBy({ id: 'asc' })
+        .many();
+      expect(assignments.success).toBe(true);
+      expect(assignments.data).toEqual([
+        { title: 'First', ownerRef: 'First', __kunii_match: 'First', owner: { name: 'Ada' } },
+        { title: 'Unassigned', ownerRef: 'Unassigned', __kunii_match: 'Unassigned' },
+        { title: 'Second', ownerRef: 'Second', __kunii_match: 'Second', owner: { name: 'Ada' } },
+      ]);
+
+      const member = await db.members.select(['name']).include({
+        assignments: { select: ['title', 'ownerRef'], orderBy: { id: 'desc' }, limit: 1 },
+      }).one();
+      expect(member).toEqual({ success: true, data: { name: 'Ada', assignments: [{ title: 'Second', ownerRef: 'ada' }] } });
+    });
+
+    it('keeps parent, child, and nested matching keys internal', async () => {
+      const result = await db.users.where({ id: 1 }).select(['name']).include({
+        posts: {
+          select: ['title'], orderBy: { id: 'asc' }, limit: 1,
+          include: { comments: { select: ['body'], orderBy: { id: 'asc' } } },
+        },
+      }).first();
+      expect(result).toEqual({ success: true, data: { name: 'Ada', posts: [
+        { title: 'hello', comments: [{ body: 'hello comment' }, { body: 'second comment' }] },
+      ] } });
+    });
+
+    it('returns relation query failures through many, first, and one', async () => {
+      for (const terminal of ['many', 'first', 'one'] as const) {
+        const result = await db.users.where({ id: 1 }).include({
+          posts: { include: { comments: { where: { missingRelationColumn: 1 } } } },
+        })[terminal]();
+        expect(result.success).toBe(false);
+        expect(result.error).toMatch(/Include posts\.comments.*no such column: missingRelationColumn/i);
+        expect(result.data).toBeUndefined();
+      }
     });
 
     it('loads nested includes on included rows', async () => {

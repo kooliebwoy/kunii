@@ -16,40 +16,63 @@
 
 import { DurableObject } from 'cloudflare:workers';
 import { autoMigrate, initKuniiDO, kunii } from '../../src/index.js';
+import type { KuniiSchema } from '../../src/index.js';
 import { runDurableObjectMigrations } from '../../src/migrations/index.js';
-import type { SchemaDsl } from '../../src/types.js';
+import type { KuniiSchemaDefinition } from '../../src/schema.js';
 
-export const testSchema: SchemaDsl = {
+export const testSchema: KuniiSchemaDefinition = {
   name: 'orm-integration',
   version: 1,
   tables: {
     users: {
-      id: 'integer primary key',
-      email: 'text not null',
-      name: 'text',
-      tier: 'text default free',
-      meta: 'json',
-      deleted_at: 'timestamp_ms',
+      columns: {
+        id: { type: 'integer', primaryKey: true },
+        email: { type: 'text', notNull: true },
+        name: { type: 'text' },
+        tier: { type: 'text', default: 'free' },
+        meta: { type: 'json' },
+        deleted_at: { type: 'integer', mode: 'timestamp_ms' },
+      },
     },
     events: {
-      id: 'integer primary key',
-      userId: 'integer',
-      kind: 'text not null',
-      payload: 'json',
+      columns: {
+        id: { type: 'integer', primaryKey: true },
+        userId: { type: 'integer' },
+        kind: { type: 'text', notNull: true },
+        payload: { type: 'json' },
+      },
     },
     posts: {
-      id: 'integer primary key',
-      userId: 'integer -> users.id',
-      title: 'text not null',
-      published: 'integer default 0',
-      createdAt: 'integer',
-      views: 'integer default 0',
-      meta: 'json',
+      columns: {
+        id: { type: 'integer', primaryKey: true },
+        userId: { type: 'integer', references: { table: 'users', column: 'id' } },
+        title: { type: 'text', notNull: true },
+        published: { type: 'integer', default: 0 },
+        createdAt: { type: 'integer' },
+        views: { type: 'integer', default: 0 },
+        meta: { type: 'json' },
+      },
     },
     comments: {
-      id: 'integer primary key',
-      postId: 'integer -> posts.id',
-      body: 'text not null',
+      columns: {
+        id: { type: 'integer', primaryKey: true },
+        postId: { type: 'integer', references: { table: 'posts', column: 'id' } },
+        body: { type: 'text', notNull: true },
+      },
+    },
+    members: {
+      columns: {
+        id: { type: 'integer', primaryKey: true },
+        handle: { type: 'text', notNull: true, unique: true },
+        name: { type: 'text', notNull: true },
+      },
+    },
+    assignments: {
+      columns: {
+        id: { type: 'integer', primaryKey: true },
+        ownerRef: { type: 'text', references: { table: 'members', column: 'handle' } },
+        title: { type: 'text', notNull: true },
+      },
     },
   },
 };
@@ -121,7 +144,7 @@ export class TestDO extends DurableObject<Env> {
 
   async reset() {
     // Delete child tables before parents so FK constraints don't fire.
-    const orderedTables = ['comments', 'posts', 'events', 'users'];
+    const orderedTables = ['assignments', 'members', 'comments', 'posts', 'events', 'users'];
     for (const name of orderedTables) {
       try {
         this.ctx.storage.sql.exec(`DELETE FROM ${name}`);
@@ -131,11 +154,11 @@ export class TestDO extends DurableObject<Env> {
     }
   }
 
-  async migrateSchema(schema: SchemaDsl): Promise<any> {
+  async migrateSchema(schema: KuniiSchemaDefinition): Promise<any> {
     return runDurableObjectMigrations(this.ctx.storage, schema);
   }
 
-  initializeSchema(schema: SchemaDsl) {
+  initializeSchema(schema: KuniiSchema) {
     try {
       initKuniiDO(this.ctx.storage, schema);
       return { success: true, error: '' };

@@ -134,7 +134,7 @@ describe('migration SQL generation', () => {
     ]);
   });
 
-  it('creates FTS5 virtual tables from the schema DSL shape', () => {
+  it('creates FTS5 virtual tables from a normalized schema', () => {
     const schema: DatabaseSchema = {
       name: 'knowledge',
       tables: [],

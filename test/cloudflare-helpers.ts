@@ -1,12 +1,14 @@
-import type { SchemaDsl } from '../src/types.js';
+import type { KuniiSchemaDefinition } from '../src/schema.js';
 
-export const appSchema: SchemaDsl = {
+export const appSchema: KuniiSchemaDefinition = {
   name: 'app',
   version: 1,
   tables: {
     todos: {
-      id: 'integer primary key',
-      title: 'text not null',
+      columns: {
+        id: { type: 'integer', primaryKey: true },
+        title: { type: 'text', notNull: true },
+      },
     },
   },
 };

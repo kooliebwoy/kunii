@@ -1,6 +1,5 @@
 /** Runtime migrations for D1 and SQLite. */
-import type { SchemaDsl } from '../types.js';
-import type { Column, DatabaseSchema, Index, Table } from '../schema.js';
+import type { Column, DatabaseSchema, Index, KuniiSchema, Table } from '../schema.js';
 import { ensureNormalizedSchema } from '../schema.js';
 import { addedColumnDefinition, diffSchemas, q, sameIndexDefinition, renderColumnDef, renderCreateVirtualTableSql } from './generator.js';
 import { matchesTableDefinition, sameSql, sqlTokens, tableClauses } from './definitions.js';
@@ -10,8 +9,8 @@ import { planTableRebuilds } from './rebuilds.js';
 export interface MigrateOptions {
   /** SQL executor — how to run queries against the database */
   execute: MigrationExecutor;
-  /** Schema to migrate to (SchemaDsl or DatabaseSchema) */
-  schema: DatabaseSchema | SchemaDsl;
+  /** Schema to migrate to. Accepts a TypeScript definition or normalized schema. */
+  schema: KuniiSchema;
   /** Schema name — used as the migration tag prefix */
   schemaName?: string;
   /** Full D1 client — enables batch execution for migrations and introspection */
@@ -105,6 +104,17 @@ function hashSchema(schema: DatabaseSchema): string {
     hash = (hash * 0x01000193) >>> 0;
   }
   return hash.toString(16).padStart(8, '0');
+}
+
+function sameRequestedSchema(previous: string, requested: string): boolean {
+  if (previous === requested) return true;
+  // Compare object properties independently of insertion order. Array order
+  // remains significant, including the order of columns and index keys.
+  const sorted = (json: string) => JSON.stringify(JSON.parse(json), (_key, value) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
+  });
+  return sorted(previous) === sorted(requested);
 }
 
 function* getLatestMigration(execute: MigrationExecutor, schemaName: string): MigrationSteps<Migration | undefined> {
@@ -229,7 +239,7 @@ function* migrationSteps(options: MigrateOptions): MigrationSteps<MigrateResult>
     } else if (previous?.version !== undefined && target.version === undefined) {
       throw new Error('A versioned database requires a versioned schema');
     } else if (previous && previous.version === target.version && target.version !== undefined &&
-      (previous.requested !== undefined ? previous.requested !== requested : latest?.schema_hash !== hash)) {
+      (previous.requested !== undefined ? !sameRequestedSchema(previous.requested, requested) : latest?.schema_hash !== hash)) {
       throw new Error(`Schema version ${target.version} is immutable; increment the version for schema changes`);
     } else if (latest?.schema_hash === hash && previous?.format === 2 && !previous.unresolved &&
       (target.version ?? -Infinity) <= (previous.version ?? -Infinity)) {
@@ -350,7 +360,7 @@ function* pendingSteps(options: MigrateOptions): MigrationSteps<boolean> {
     const latest = yield* getLatestMigration(options.execute, options.schemaName ?? target.name);
     const previous = latest?.schema_json ? JSON.parse(latest.schema_json) as Snapshot : undefined;
     return !isOlder(target, previous) && (latest?.schema_hash !== hashSchema(target) ||
-      (previous?.requested !== undefined && previous.requested !== JSON.stringify(target)) ||
+      (previous?.requested !== undefined && !sameRequestedSchema(previous.requested, JSON.stringify(target))) ||
       previous?.unresolved === true || previous?.format !== 2 ||
       (previous !== undefined && (target.version ?? -Infinity) > (previous.version ?? -Infinity)));
   } catch {

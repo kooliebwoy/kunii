@@ -18,40 +18,39 @@ npm install @kuratchi/kunii
 
 ### 1. Define your schema
 
-Define tables, mixins, indexes, FTS5 virtual tables, JSON columns, enums, and foreign keys with a compact object DSL:
+Define tables and columns with plain TypeScript objects. The keys are the SQLite names.
 
 ```ts
-// src/schema.ts
-import type { SchemaDsl } from '@kuratchi/kunii';
+// src/db/schema.ts
+import type { KuniiSchemaDefinition } from '@kuratchi/kunii';
 
-export const appSchema: SchemaDsl = {
+export const appSchema = {
   name: 'app',
   version: 1,
-  mixins: {
-    timestamps: {
-      created_at: 'text default now',
-      updated_at: 'text default now',
-    },
-  },
   tables: {
     users: {
-      id: 'integer primary key',
-      email: 'text not null unique',
-      tier: 'enum(free,pro,enterprise) default free',
-      meta: 'json',
-      '...timestamps': true,
+      columns: {
+        id: { type: 'integer', primaryKey: true },
+        email: { type: 'text', notNull: true, unique: true },
+        tier: { type: 'text', enum: ['free', 'pro', 'enterprise'], default: 'free' },
+        meta: { type: 'json' },
+      },
     },
     todos: {
-      id: 'integer primary key',
-      userId: 'integer not null -> users.id cascade',
-      title: 'text not null',
-      done: 'boolean not null default 0',
-      '...timestamps': true,
-    },
-  },
-  indexes: {
-    todos: {
-      idx_todos_user_done: { columns: ['userId', 'done'] },
+      columns: {
+        id: { type: 'integer', primaryKey: true },
+        userId: {
+          type: 'integer',
+          notNull: true,
+          references: { table: 'users', column: 'id', onDelete: 'cascade' },
+        },
+        title: { type: 'text', notNull: true },
+        done: { type: 'integer', mode: 'boolean', notNull: true, default: false },
+        created_at: { type: 'text', notNull: true, default: { sql: 'CURRENT_TIMESTAMP' } },
+      },
+      indexes: {
+        idx_todos_user_done: { columns: ['userId', 'done'] },
+      },
     },
   },
   virtualTables: {
@@ -61,10 +60,67 @@ export const appSchema: SchemaDsl = {
       options: ["tokenize='porter unicode61'"],
     },
   },
-};
+} as const satisfies KuniiSchemaDefinition;
 ```
 
-> 📖 See [Schema DSL](https://kuratchi.dev/docs/kunii/schema-dsl) for all column types (`text`, `integer`, `real`, `blob`, `json`, `boolean`, `timestamp_ms`), constraints, and normalization helpers.
+Use `default: 'free'` for a literal or `default: { sql: 'CURRENT_TIMESTAMP' }` for a SQLite expression. Columns can use `text`, `integer`, `real`, `blob`, or `json`. For integer-backed application values, use `mode: 'boolean'` or `mode: 'timestamp_ms'`. Call `validateSchema(appSchema)` to inspect the effective schema without opening a database.
+
+For an application that used the retired string DSL, see [Converting a schema definition](MIGRATIONS.md#converting-a-schema-definition).
+
+#### Split tables and reuse columns
+
+Export table definitions from their own files. Use a shared column definition where the tables should have the same behavior.
+
+```ts
+// db/columns.ts
+export const createdAt = {
+  type: 'text',
+  notNull: true,
+  default: { sql: 'CURRENT_TIMESTAMP' },
+} as const;
+```
+
+```ts
+// db/users.ts
+import type { KuniiTableDefinition } from '@kuratchi/kunii';
+import { createdAt } from './columns.js';
+
+export const users = {
+  columns: { id: { type: 'integer', primaryKey: true }, createdAt },
+} as const satisfies KuniiTableDefinition;
+```
+
+```ts
+// db/todos.ts
+import type { KuniiTableDefinition } from '@kuratchi/kunii';
+import { createdAt } from './columns.js';
+
+export const todos = {
+  columns: {
+    id: { type: 'integer', primaryKey: true },
+    ownerId: { type: 'integer', notNull: true, references: { table: 'users', column: 'id' } },
+    title: { type: 'text', notNull: true },
+    createdAt,
+  },
+} as const satisfies KuniiTableDefinition;
+```
+
+```ts
+// db/schema.ts
+import { validateSchema, type KuniiSchemaDefinition } from '@kuratchi/kunii';
+import { todos } from './todos.js';
+import { users } from './users.js';
+
+export const appSchema = {
+  name: 'app',
+  version: 1,
+  tables: { users, todos },
+} as const satisfies KuniiSchemaDefinition;
+
+validateSchema(appSchema);
+```
+
+The keys in `tables` give the tables their SQLite names. Foreign keys name those tables, so reference checking can run on the assembled schema. The version belongs to the assembled schema. Changing a shared definition can change every table that imports it and may require a forward migration. For larger fragments, standard object spread works. When spread keys overlap, JavaScript keeps the last value. Listing shared columns by name makes each table's choices visible.
 
 ### 2. Connect to D1
 
@@ -277,7 +333,7 @@ db.users.sql({ query: 'LOWER(email) = ?', params: ['ada@example.com'] })
 
 ## First-Class JSON Columns
 
-Mark a column `'json'` in your schema and Kunii compiles dotted paths and array indexes to surgical SQLite JSON expressions—no manual `json_extract` and no hauling full blobs into your Worker just to filter or patch a field.
+Set a column's `type` to `'json'` and Kunii compiles dotted paths and array indexes to surgical SQLite JSON expressions—no manual `json_extract` and no hauling full blobs into your Worker just to filter or patch a field.
 
 ```ts
 // Reads compile to `->>` (SQL-typed extraction)
@@ -302,7 +358,7 @@ await db.users.where({ id: 1 }).update({
 
 ## Relations
 
-Declare foreign keys in your schema with `'-> table.column'` and Kunii builds a relation registry for both `where()` existence/count predicates and `include()` eager loading:
+Declare foreign keys with `references: { table, column }` to enable relation predicates and eager loading. `include()` follows those references in either direction, including custom column names and referenced keys other than `id`. If two references connect the same tables, use `localKey` and `foreignKey` to pick the columns on the current and included tables. Matching keys omitted from `select()` stay internal. A failed eager-load query returns `success: false` with the relation and database error.
 
 ```ts
 // Filter parents by child existence or count
@@ -317,7 +373,7 @@ await db.users.include({
     where: { done: 0 },
     orderBy: { created_at: 'desc' },
     limit: 5,                   // top 5 PER USER via ROW_NUMBER() window function
-    select: ['id', 'title'],    // FK is automatically included to stitch rows
+    select: ['id', 'title'],    // Only these fields are returned on each todo
   },
 }).many();
 ```
@@ -379,7 +435,7 @@ const topAuthors = await db.posts
 
 ## Type Generation (`@kuratchi/kunii/codegen`)
 
-Generate a `.d.ts` file from your `SchemaDsl` or `DatabaseSchema` for full row-type inference across chains:
+Generate a `.d.ts` file from your TypeScript schema or a normalized `DatabaseSchema` for row types:
 
 ```ts
 import { generateTypes } from '@kuratchi/kunii/codegen';
@@ -417,7 +473,7 @@ const user = await db.users.where({ id: 1 }).first();
 
 When using `initKuniiORM` (or framework adapters), Kunii automatically tracks and applies schema changes at runtime in a `_kuratchi_migrations` table.
 
-The D1 migrator creates missing tables, columns, and indexes. It preserves columns and indexes omitted from the target schema, including objects created outside Kunii. A forward version can rename a column with `mobile: 'text renameFrom phone'`, or `renameFrom: 'phone'` on a normalized column. Keep the hint until supported databases have upgraded. Kunii also rebuilds fully verified tables for constraint and default changes when dependencies allow an atomic swap. See [the runtime migration specification](MIGRATIONS.md) for supported operations and dependency limits. Kunii logs migration warnings before executing the plan, and `migrateOnce(env)` returns each binding's result.
+The D1 migrator creates missing tables, columns, and indexes. It preserves columns and indexes omitted from the target schema, including objects created outside Kunii. A forward version can rename a column with `mobile: { type: 'text', renameFrom: 'phone' }` in its table's columns. Keep the hint until supported databases have upgraded. Kunii also rebuilds fully verified tables for constraint and default changes when dependencies allow an atomic swap. See [the runtime migration specification](MIGRATIONS.md) for supported operations and dependency limits. Kunii logs migration warnings before executing the plan, and `migrateOnce(env)` returns each binding's result.
 
 Increase `schema.version` for forward deployments. Kunii skips versions older than its recorded snapshot. With a native D1 binding, a newer version can also replace an index that Kunii created and whose live definition still matches its recorded definition. D1 commits the replacement and migration history together. Legacy history is upgraded in place. Deploy this version of Kunii to every active Worker before relying on rollback protection.
 

@@ -1,8 +1,8 @@
 import { env } from 'cloudflare:workers';
 import { describe, expect, it } from 'vitest';
 import { initKuniiORM } from '../../src/init.js';
+import type { KuniiColumnDefinition, KuniiSchema, KuniiSchemaDefinition, KuniiTableDefinition } from '../../src/index.js';
 import { splitSqlStatements } from '../../src/migrations/utils.js';
-import type { SchemaDsl } from '../../src/types.js';
 
 async function database(backend: 'D1' | 'DO') {
   const table = 'parity_' + crypto.randomUUID().replaceAll('-', '');
@@ -13,30 +13,55 @@ async function database(backend: 'D1' | 'DO') {
     if (result.error) throw new Error(result.error);
     return result.rows;
   };
-  const migrate = async (schema: SchemaDsl) => {
+  const migrate = async (schema: KuniiSchema) => {
     if (backend === 'DO') {
       const result = await stub.initializeSchema(schema);
       if (!result.success) throw new Error(result.error);
     } else await initKuniiORM({ DB: schema }).migrateOnce({ DB: env.DB });
   };
-  const schema = (version: number, columns: Record<string, string>): SchemaDsl => ({
-    name: table, version, tables: { [table]: { id: 'integer primary key', ...columns } },
+  const schema = (version: number, columns: Record<string, KuniiColumnDefinition>, indexes?: KuniiTableDefinition['indexes']): KuniiSchemaDefinition => ({
+    name: table, version, tables: { [table]: { columns: { id: { type: 'integer', primaryKey: true }, ...columns }, indexes } },
   });
   const history = () => exec(`SELECT version FROM _kuratchi_migrations WHERE schema_name = '${table}' ORDER BY version`);
   return { table, exec, migrate, schema, history };
 }
 
 describe.each(['D1', 'DO'] as const)('%s public initialization migration parity', backend => {
-  it('parses spaced defaults and all multiword foreign-key actions', async () => {
+  it('adopts an equivalent object definition and preserves rows and indexes through later edits', async () => {
+    const { table, exec, migrate, schema, history } = await database(backend);
+    await migrate({ name: table, version: 1, tables: [{ name: table, columns: [
+      { name: 'id', type: 'integer', primaryKey: true },
+      { name: 'title', type: 'text', default: { kind: 'value', value: 'draft' }, notNull: true },
+    ] }] });
+    await exec(`INSERT INTO ${table} (id, title) VALUES (1, 'keep me')`);
+
+    const title = { type: 'text', notNull: true, default: 'draft' } as const;
+    await migrate(schema(1, { title }));
+    expect(await history()).toHaveLength(1);
+
+    const status = { type: 'text', notNull: true, enum: ['open', 'done'], default: 'open' } as const;
+    const indexes = { [`${table}_status`]: { columns: ['status'] } };
+    await migrate(schema(2, { title, status }, indexes));
+    await expect(exec(`INSERT INTO ${table} (id, status) VALUES (2, 'pending')`)).rejects.toThrow(/CHECK constraint/i);
+    await migrate(schema(3, { label: { ...title, renameFrom: 'title' }, status }, indexes));
+
+    expect(await history()).toHaveLength(3);
+    expect(await exec(`SELECT id, label, status FROM ${table}`)).toEqual([{ id: 1, label: 'keep me', status: 'open' }]);
+    expect(await exec(`PRAGMA index_info(${table}_status)`)).toEqual([expect.objectContaining({ name: 'status' })]);
+  });
+
+  it('applies expression defaults and multiword foreign-key actions', async () => {
     const { table, exec, migrate } = await database(backend);
     await migrate({ name: table, version: 1, tables: {
-      [table]: { id: 'integer primary key' },
+      [table]: { columns: { id: { type: 'integer', primaryKey: true } } },
       [table + '_child']: {
-        id: 'integer primary key',
-        nullable: `integer -> ${table}.id set null`,
-        fallback: `integer default 0 -> ${table}.id set default`,
-        fixed: `integer -> ${table}.id no action`,
-        created: "integer default (strftime('%s', 'now'))",
+        columns: {
+          id: { type: 'integer', primaryKey: true },
+          nullable: { type: 'integer', references: { table, column: 'id', onDelete: 'set null' } },
+          fallback: { type: 'integer', references: { table, column: 'id', onDelete: 'set default' }, default: 0 },
+          fixed: { type: 'integer', references: { table, column: 'id', onDelete: 'no action' } },
+          created: { type: 'integer', default: { sql: "(strftime('%s', 'now'))" } },
+        },
       },
     } });
     await exec(`INSERT INTO ${table} VALUES (0), (1)`);
@@ -60,12 +85,12 @@ describe.each(['D1', 'DO'] as const)('%s public initialization migration parity'
 
   it('preserves data through rename, rebuild, raw defaults, repeated hints, and rollback', async () => {
     const { table, exec, migrate, schema, history } = await database(backend);
-    const first = schema(1, { phone: 'text' });
+    const first = schema(1, { phone: { type: 'text' } });
     await migrate(first);
     await exec(`INSERT INTO ${table} VALUES (1, '555')`);
-    await migrate(schema(3, { mobile: 'text renameFrom phone' }));
-    await migrate(schema(4, { mobile: 'text renameFrom phone' }));
-    const final = schema(5, { mobile: 'text not null unique', created: "text default (strftime('%s', 'now'))", label: 'text default "a;b"' });
+    await migrate(schema(3, { mobile: { type: 'text', renameFrom: 'phone' } }));
+    await migrate(schema(4, { mobile: { type: 'text', renameFrom: 'phone' } }));
+    const final = schema(5, { mobile: { type: 'text', notNull: true, unique: true }, created: { type: 'text', default: { sql: "(strftime('%s', 'now'))" } }, label: { type: 'text', default: 'a;b' } });
     await migrate(final);
     await migrate(final);
     await migrate(first);
@@ -77,9 +102,9 @@ describe.each(['D1', 'DO'] as const)('%s public initialization migration parity'
 
   it('rolls back invalid data and permits a corrected retry', async () => {
     const { table, exec, migrate, schema, history } = await database(backend);
-    await migrate(schema(1, { email: 'text' }));
+    await migrate(schema(1, { email: { type: 'text' } }));
     await exec(`INSERT INTO ${table} VALUES (1, 'same'), (2, 'same')`);
-    const next = schema(2, { email: 'text unique' });
+    const next = schema(2, { email: { type: 'text', unique: true } });
     await expect(migrate(next)).rejects.toThrow(/UNIQUE/);
     expect(await history()).toHaveLength(1);
     expect(await exec(`SELECT COUNT(*) AS n FROM ${table}`)).toEqual([{ n: 2 }]);
@@ -90,9 +115,9 @@ describe.each(['D1', 'DO'] as const)('%s public initialization migration parity'
 
   it('enforces version immutability and rejects conflicting rename destinations', async () => {
     const { table, exec, migrate, schema, history } = await database(backend);
-    await migrate(schema(1, { old: 'text', destination: 'text' }));
-    await expect(migrate(schema(1, { changed: 'text' }))).rejects.toThrow('immutable');
-    await expect(migrate(schema(2, { destination: 'text renameFrom old' }))).rejects.toThrow('also exists');
+    await migrate(schema(1, { old: { type: 'text' }, destination: { type: 'text' } }));
+    await expect(migrate(schema(1, { changed: { type: 'text' } }))).rejects.toThrow('immutable');
+    await expect(migrate(schema(2, { destination: { type: 'text', renameFrom: 'old' } }))).rejects.toThrow('also exists');
     expect(await history()).toHaveLength(1);
     expect((await exec(`PRAGMA table_info(${table})`)).map(row => row.name)).toEqual(['id', 'old', 'destination']);
   });
@@ -102,7 +127,7 @@ describe.each(['D1', 'DO'] as const)('%s public initialization migration parity'
     await exec(`CREATE TABLE ${table} (id INTEGER PRIMARY KEY, email TEXT, extra TEXT)`);
     await exec(`CREATE INDEX ${table}_extra ON ${table}(extra)`);
     await exec(`INSERT INTO ${table} VALUES (1, NULL, 'keep')`);
-    await migrate(schema(1, { email: 'text not null unique' }));
+    await migrate(schema(1, { email: { type: 'text', notNull: true, unique: true } }));
     expect(await history()).toHaveLength(0);
     expect(await exec(`SELECT extra FROM ${table}`)).toEqual([{ extra: 'keep' }]);
     expect(await exec(`PRAGMA index_list(${table})`)).toContainEqual(expect.objectContaining({ name: table + '_extra' }));
@@ -110,9 +135,10 @@ describe.each(['D1', 'DO'] as const)('%s public initialization migration parity'
 
   it('automatically replaces an owned index and preserves it on code rollback', async () => {
     const { table, exec, migrate, schema } = await database(backend);
-    const first = { ...schema(1, { email: 'text' }), indexes: { [table]: { [table + '_lookup']: { columns: ['email'] } } } };
+    const columns = { email: { type: 'text' } } as const;
+    const first = schema(1, columns, { [`${table}_lookup`]: { columns: ['email'] } });
     await migrate(first);
-    await migrate({ ...first, version: 2, indexes: { [table]: { [table + '_lookup']: { columns: ['id'], unique: true } } } });
+    await migrate(schema(2, columns, { [`${table}_lookup`]: { columns: ['id'], unique: true } }));
     await migrate(first);
     expect(await exec(`PRAGMA index_info(${table}_lookup)`)).toEqual([expect.objectContaining({ name: 'id' })]);
     expect(await exec(`PRAGMA index_list(${table})`)).toContainEqual(expect.objectContaining({ unique: 1 }));
@@ -120,36 +146,36 @@ describe.each(['D1', 'DO'] as const)('%s public initialization migration parity'
 
   it('protects cascading child rows and permits native parent-column renames', async () => {
     const { table, exec, migrate, schema } = await database(backend);
-    await migrate(schema(1, { label: 'text' }));
+    await migrate(schema(1, { label: { type: 'text' } }));
     await exec(`INSERT INTO ${table} VALUES (1, 'keep')`);
     await exec(`CREATE TABLE ${table}_child (parent INTEGER REFERENCES ${table}(id) ON DELETE CASCADE)`);
     await exec(`INSERT INTO ${table}_child VALUES (1)`);
-    await expect(migrate(schema(2, { label: 'text unique' }))).rejects.toThrow('incoming foreign keys');
-    await migrate({ name: table, version: 2, tables: { [table]: { key: 'integer primary key renameFrom id', label: 'text' } } });
+    await expect(migrate(schema(2, { label: { type: 'text', unique: true } }))).rejects.toThrow('incoming foreign keys');
+    await migrate({ name: table, version: 2, tables: { [table]: { columns: { key: { type: 'integer', primaryKey: true, renameFrom: 'id' }, label: { type: 'text' } } } } });
     expect(await exec(`SELECT parent FROM ${table}_child`)).toEqual([{ parent: 1 }]);
     expect(await exec(`PRAGMA foreign_key_list(${table}_child)`)).toContainEqual(expect.objectContaining({ to: 'key' }));
   });
 
   it('preserves multi-statement triggers and semicolon literals through rebuilds', async () => {
     const { table, exec, migrate, schema } = await database(backend);
-    await migrate(schema(1, { value: 'text' }));
+    await migrate(schema(1, { value: { type: 'text' } }));
     const script = `CREATE TABLE ${table}_audit (value TEXT);
       CREATE TRIGGER ${table}_trigger AFTER INSERT ON ${table} BEGIN
         INSERT INTO ${table}_audit VALUES (CASE WHEN new.value IS NULL THEN 'null;' ELSE new.value END);
         INSERT INTO ${table}_audit VALUES ('second;');
       END;`;
     for (const statement of splitSqlStatements(script)) await exec(statement);
-    await migrate(schema(2, { value: 'text not null default "a;b"' }));
+    await migrate(schema(2, { value: { type: 'text', notNull: true, default: 'a;b' } }));
     await exec(`INSERT INTO ${table} (id) VALUES (1)`);
     expect(await exec(`SELECT value FROM ${table}_audit ORDER BY rowid`)).toEqual([{ value: 'a;b' }, { value: 'second;' }]);
   });
 
   it('preserves every row through a populated rebuild', async () => {
     const { table, exec, migrate, schema } = await database(backend);
-    await migrate(schema(1, { value: 'text' }));
+    await migrate(schema(1, { value: { type: 'text' } }));
     await exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<500)
       INSERT INTO ${table} SELECT i, 'value-' || i FROM n`);
-    await migrate(schema(2, { value: 'text not null unique' }));
+    await migrate(schema(2, { value: { type: 'text', notNull: true, unique: true } }));
     expect(await exec(`SELECT COUNT(*) AS n, SUM(id) AS total FROM ${table} WHERE value = 'value-' || id`)).toEqual([{ n: 500, total: 125250 }]);
   });
 });

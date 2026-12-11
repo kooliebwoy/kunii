@@ -23,8 +23,11 @@ export type {
 } from './init.js';
 
 // Schema
-export { normalizeSchema, ensureNormalizedSchema } from './schema.js';
-export type { DatabaseSchema, Column, Index, SqlDefault, Reference, VirtualTable } from './schema.js';
+export { normalizeSchema, ensureNormalizedSchema, validateSchema } from './schema.js';
+export type {
+  KuniiSchemaDefinition, KuniiTableDefinition, KuniiColumnDefinition,
+  DatabaseSchema, Column, Index, SqlDefault, Reference, VirtualTable,
+} from './schema.js';
 // `Table` from schema.js is a column-list table definition. Renamed on
 // re-export to avoid clashing with the query-side `Table<Row>` interface
 // from types.js, which is the user-facing API surface and gets the bare
@@ -41,7 +44,6 @@ export type {
   TableApi, TableQuery,
   // Batch.
   BatchTable, BatchTransaction, BatchCallback, BatchResult,
-  ColumnDefString, TableDsl, MixinsDsl, IndexDsl, TableIndexesDsl, Fts5TableDsl, VirtualTableDsl, SchemaDsl,
   OrmAdapterConfig, ExecutorAdapterConfig,
 } from './types.js';
 

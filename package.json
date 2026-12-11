@@ -1,6 +1,6 @@
 {
   "name": "@kuratchi/kunii",
-  "version": "0.0.4",
+  "version": "0.1.0",
   "description": "Lightweight D1/SQLite ORM for Cloudflare Workers",
   "license": "MIT",
   "type": "module",

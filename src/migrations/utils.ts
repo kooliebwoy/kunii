@@ -2,8 +2,7 @@
  * Migration utilities
  */
 
-import type { DatabaseSchema } from '../schema.js';
-import type { SchemaDsl } from '../types.js';
+import type { DatabaseSchema, KuniiSchema } from '../schema.js';
 import { ensureNormalizedSchema as ensureSchema } from '../schema.js';
 import { buildInitialSql } from './generator.js';
 
@@ -21,7 +20,7 @@ export function generateInitialMigrationBundle(schema: DatabaseSchema, opts?: { 
   return { journal, migrations };
 }
 
-export function generateInitialMigration(schema: DatabaseSchema | SchemaDsl): {
+export function generateInitialMigration(schema: KuniiSchema): {
   journal: any;
   migrations: Record<string, () => Promise<string>>;
 } {

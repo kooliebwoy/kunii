@@ -1,5 +1,5 @@
 /**
- * Phase D: type generation from schema DSL.
+ * Type generation from TypeScript schema definitions.
  *
  * `generateTypes(schema)` walks the schema and produces a `.d.ts` source
  * string with one `XxxRow` interface per table plus an `XxxOrm`
@@ -18,21 +18,25 @@
 
 import { describe, it, expect } from 'vitest';
 import { generateTypes } from '../src/codegen.js';
-import type { SchemaDsl } from '../src/types.js';
+import type { KuniiSchemaDefinition } from '../src/schema.js';
 
 describe('generateTypes', () => {
   it('emits one XxxRow interface per table + XxxOrm top-level', () => {
-    const schema: SchemaDsl = {
+    const schema: KuniiSchemaDefinition = {
       name: 'app',
       version: 1,
       tables: {
         users: {
-          id: 'integer primary key',
-          email: 'text not null',
+          columns: {
+            id: { type: 'integer', primaryKey: true },
+            email: { type: 'text', notNull: true },
+          },
         },
         posts: {
-          id: 'integer primary key',
-          title: 'text not null',
+          columns: {
+            id: { type: 'integer', primaryKey: true },
+            title: { type: 'text', notNull: true },
+          },
         },
       },
     };
@@ -49,15 +53,17 @@ describe('generateTypes', () => {
   });
 
   it('maps storage types to TS types', () => {
-    const schema: SchemaDsl = {
+    const schema: KuniiSchemaDefinition = {
       name: 'demo',
       version: 1,
       tables: {
         types: {
-          int: 'integer not null',
-          real: 'real not null',
-          text: 'text not null',
-          blob: 'blob not null',
+          columns: {
+            int: { type: 'integer', notNull: true },
+            real: { type: 'real', notNull: true },
+            text: { type: 'text', notNull: true },
+            blob: { type: 'blob', notNull: true },
+          },
         },
       },
     };
@@ -69,13 +75,15 @@ describe('generateTypes', () => {
   });
 
   it('honors mode: boolean and timestamp_ms', () => {
-    const schema: SchemaDsl = {
+    const schema: KuniiSchemaDefinition = {
       name: 'demo',
       version: 1,
       tables: {
         items: {
-          flag: 'boolean not null',
-          createdAt: 'timestamp_ms not null',
+          columns: {
+            flag: { type: 'integer', mode: 'boolean', notNull: true },
+            createdAt: { type: 'integer', mode: 'timestamp_ms', notNull: true },
+          },
         },
       },
     };
@@ -85,14 +93,16 @@ describe('generateTypes', () => {
   });
 
   it('makes columns nullable when not declared NOT NULL or PK', () => {
-    const schema: SchemaDsl = {
+    const schema: KuniiSchemaDefinition = {
       name: 'demo',
       version: 1,
       tables: {
         items: {
-          id: 'integer primary key',           // not null (PK)
-          required: 'text not null',           // not null
-          optional: 'text',                    // nullable
+          columns: {
+            id: { type: 'integer', primaryKey: true },           // not null (PK)
+            required: { type: 'text', notNull: true },           // not null
+            optional: { type: 'text' },                    // nullable
+          },
         },
       },
     };
@@ -103,13 +113,15 @@ describe('generateTypes', () => {
   });
 
   it('emits enum literals as union type', () => {
-    const schema: SchemaDsl = {
+    const schema: KuniiSchemaDefinition = {
       name: 'demo',
       version: 1,
       tables: {
         users: {
-          id: 'integer primary key',
-          tier: 'text enum(free,pro,enterprise) not null',
+          columns: {
+            id: { type: 'integer', primaryKey: true },
+            tier: { type: 'text', enum: ['free', 'pro', 'enterprise'], notNull: true },
+          },
         },
       },
     };
@@ -118,13 +130,15 @@ describe('generateTypes', () => {
   });
 
   it('JSON columns default to any | null', () => {
-    const schema: SchemaDsl = {
+    const schema: KuniiSchemaDefinition = {
       name: 'demo',
       version: 1,
       tables: {
         events: {
-          id: 'integer primary key',
-          payload: 'json',
+          columns: {
+            id: { type: 'integer', primaryKey: true },
+            payload: { type: 'json' },
+          },
         },
       },
     };
@@ -133,13 +147,15 @@ describe('generateTypes', () => {
   });
 
   it('JSON columns honor jsonShapes override', () => {
-    const schema: SchemaDsl = {
+    const schema: KuniiSchemaDefinition = {
       name: 'demo',
       version: 1,
       tables: {
         events: {
-          id: 'integer primary key',
-          payload: 'json not null',
+          columns: {
+            id: { type: 'integer', primaryKey: true },
+            payload: { type: 'json', notNull: true },
+          },
         },
       },
     };
@@ -150,13 +166,15 @@ describe('generateTypes', () => {
   });
 
   it('quotes table/column names that are not bare identifiers', () => {
-    const schema: SchemaDsl = {
+    const schema: KuniiSchemaDefinition = {
       name: 'demo',
       version: 1,
       tables: {
         users: {
-          'first-name': 'text',
-          email_address: 'text',
+          columns: {
+            'first-name': { type: 'text' },
+            email_address: { type: 'text' },
+          },
         },
       },
     };
@@ -167,20 +185,20 @@ describe('generateTypes', () => {
   });
 
   it('PascalCases multi-word schema names for the Orm interface', () => {
-    const schema: SchemaDsl = {
+    const schema: KuniiSchemaDefinition = {
       name: 'admin-portal',
       version: 1,
-      tables: { users: { id: 'integer primary key' } },
+      tables: { users: { columns: { id: { type: 'integer', primaryKey: true } } } },
     };
     const dts = generateTypes(schema);
     expect(dts).toContain('export interface AdminPortalOrm {');
   });
 
   it('respects ormName option', () => {
-    const schema: SchemaDsl = {
+    const schema: KuniiSchemaDefinition = {
       name: 'app',
       version: 1,
-      tables: { users: { id: 'integer primary key' } },
+      tables: { users: { columns: { id: { type: 'integer', primaryKey: true } } } },
     };
     const dts = generateTypes(schema, { ormName: 'MyDb' });
     expect(dts).toContain('export interface MyDb {');
@@ -188,10 +206,10 @@ describe('generateTypes', () => {
   });
 
   it('respects importFrom option', () => {
-    const schema: SchemaDsl = {
+    const schema: KuniiSchemaDefinition = {
       name: 'app',
       version: 1,
-      tables: { users: { id: 'integer primary key' } },
+      tables: { users: { columns: { id: { type: 'integer', primaryKey: true } } } },
     };
     const dts = generateTypes(schema, { importFrom: '../../packages/kunii/src' });
     expect(dts).toContain(
@@ -202,23 +220,27 @@ describe('generateTypes', () => {
   it('produces a stable, predictable snapshot', () => {
     // Lock in the exact emitted text for a representative schema.
     // Updates here are intentional behavior changes — review carefully.
-    const schema: SchemaDsl = {
+    const schema: KuniiSchemaDefinition = {
       name: 'app',
       version: 2,
       tables: {
         users: {
-          id: 'integer primary key',
-          email: 'text not null',
-          name: 'text',
-          tier: 'text enum(free,pro) not null default free',
-          meta: 'json',
-          deleted_at: 'timestamp_ms',
+          columns: {
+            id: { type: 'integer', primaryKey: true },
+            email: { type: 'text', notNull: true },
+            name: { type: 'text' },
+            tier: { type: 'text', enum: ['free', 'pro'], notNull: true, default: 'free' },
+            meta: { type: 'json' },
+            deleted_at: { type: 'integer', mode: 'timestamp_ms' },
+          },
         },
         posts: {
-          id: 'integer primary key',
-          userId: 'integer -> users.id',
-          title: 'text not null',
-          published: 'boolean not null default 0',
+          columns: {
+            id: { type: 'integer', primaryKey: true },
+            userId: { type: 'integer', references: { table: 'users', column: 'id' } },
+            title: { type: 'text', notNull: true },
+            published: { type: 'integer', mode: 'boolean', notNull: true, default: 0 },
+          },
         },
       },
     };
@@ -256,7 +278,7 @@ describe('generateTypes', () => {
     );
   });
 
-  it('accepts a normalized DatabaseSchema (not just DSL)', () => {
+  it('accepts a normalized DatabaseSchema', () => {
     // ensureNormalizedSchema short-circuits for already-normalized input.
     const dts = generateTypes({
       name: 'app',

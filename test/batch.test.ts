@@ -12,27 +12,27 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { createMockExecutor, type MockExecutor } from './helpers.js';
 import { kunii } from '../src/index.js';
-import type { DatabaseSchema } from '../src/schema.js';
+import type { KuniiSchemaDefinition } from '../src/schema.js';
 
-const schema: Pick<DatabaseSchema, 'tables'> = {
-  tables: [
-    {
-      name: 'users',
-      columns: [
-        { name: 'id', type: 'integer', primaryKey: true },
-        { name: 'email', type: 'text' },
-        { name: 'tier', type: 'text' },
-      ],
+const schema: KuniiSchemaDefinition = {
+  name: 'batch',
+  version: 1,
+  tables: {
+    users: {
+      columns: {
+        id: { type: 'integer', primaryKey: true },
+        email: { type: 'text' },
+        tier: { type: 'text' },
+      },
     },
-    {
-      name: 'audit',
-      columns: [
-        { name: 'id', type: 'integer', primaryKey: true },
-        { name: 'event', type: 'text' },
-        { name: 'userId', type: 'integer' },
-      ],
+    audit: {
+      columns: {
+        id: { type: 'integer', primaryKey: true },
+        event: { type: 'text' },
+        userId: { type: 'integer' },
+      },
     },
-  ],
+  },
 };
 
 describe('db.batch()', () => {
